@@ -34,6 +34,7 @@ Rules:
 - [x] 2026-12-11 17:15 UTC — Cleaned `.vibe`/`.claude` Bazi leftovers, created `.agents/` Antigravity harness, decoupled `memory-bank/` (no submodule), synced SHA-256 index, and prepared initial commits — harness ready for the new project — by Antigravity
 - [x] 2026-12-14 11:07 UTC — Cloned full harness from the previous project repo into translation-app-customize, renamed repo refs, scoped domain to the translation app, wrote v1.0 plan (`docs/plan/v1.0-translation-app-plan.md`) after stack research — next: start M1 (Rust workspace + Tauri v2 + Docker Postgres + sqlx schema) — by Mistral Vibe
 - [x] 2026-12-14 11:30 UTC — AI Conversation upgraded to dual-mode (Local Ollama ↔ Mistral API key, mode toggle button in UI); added testing strategy (smoke test, autobot, per-phase e2e report with screenshots) to the plan; removed all legacy project references — by Mistral Vibe
+- [x] 2026-12-14 12:30 UTC — v1.0 implemented end-to-end (M1–M7): Rust workspace (app-core/capture/autobot/src-tauri Tauri v2), Postgres-in-Docker schema + seed via sqlx migrations, popup capture (Windows), translation providers (WordNet/LibreTranslate/mock), dual-mode chat (Mistral API priority ↔ Ollama) with SSE, voice STT/TTS traits + Voxtral, mission-based session lifecycle with voice-command exit + session_reviews, autobot e2e per phase, per-phase reports in docs/reports/e2e/M1..M7. Verified in rust:latest container vs real Postgres: cargo test 9/9 pass, autobot M1–M6 all GREEN (ci-verify exit 0) — next: on a Windows machine run cargo tauri build (MSIX) + capture UI screenshots — by Mistral Vibe
 - [x] 2026-12-14 11:45 UTC — AI Conversation added voice mode: mic(cpal) → STT (Windows SpeechRecognizer via windows-rs / whisper.cpp / Voxtral Transcribe by mode) → ChatProvider → TTS (SpeechSynthesizer/Piper/Voxtral) → rodio; session lifecycle with AI-proposed mission, voice command "kết thúc/end session/stop" ends instantly, AI suggests end when mission achieved; every ended session persists transcript (messages) + AI-generated `session_reviews` report viewable in dashboard Reports tab — details in plan §3.2 — by Mistral Vibe
 
 ## Related nodes (project map)
@@ -44,6 +45,7 @@ Rules:
 - Project rules → `AGENTS.md` / `CLAUDE.md`
 - Sync scripts → `scripts/memory-pull.sh` / `scripts/memory-push.sh`
 - v1.0 plan → `docs/plan/v1.0-translation-app-plan.md` — architecture, stack, DB schema, milestones M1–M7 for the local translation/vocab app
+- v1.0 source → `crates/app-core` + `crates/capture` + `crates/autobot` + `src-tauri` + `src/` frontend; reports → `docs/reports/e2e/M1..M7/report.md`
 
 ## Decisions log
 <!-- format: - YYYY-MM-DD — decision — rationale -->

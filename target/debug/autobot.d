@@ -1,0 +1,1 @@
+/app/target/debug/autobot: /app/crates/autobot/src/main.rs /app/crates/core/src/chat.rs /app/crates/core/src/db.rs /app/crates/core/src/events.rs /app/crates/core/src/lib.rs /app/crates/core/src/models.rs /app/crates/core/src/session.rs /app/crates/core/src/translate.rs /app/crates/core/src/voice.rs /app/migrations/0001_init.sql /app/migrations/0002_seed.sql

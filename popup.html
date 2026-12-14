@@ -1,0 +1,37 @@
+<!doctype html>
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe -->
+<!-- Quick-translate popup window (always-on-top). Shows translation of the current
+     selection and actions: add to study list, copy. -->
+<html lang="en">
+<head><meta charset="UTF-8" /><title>Quick Translate</title>
+<style>
+  body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #1c2129; color: #e8eaed; }
+  #root { padding: 10px; }
+  button { margin: 4px 4px 0 0; padding: 4px 10px; border-radius: 6px; border: 1px solid #444; background: #14171c; color: #e8eaed; cursor: pointer; }
+  button.primary { background: #4f8cff; border: 0; }
+  #out { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div id="out">Translating…</div>
+  <button class="primary" id="add">Add to study list</button>
+  <button id="copy">Copy</button>
+</div>
+<script type="module">
+  import { invoke } from "@tauri-apps/api/core";
+  const out = document.getElementById("out");
+  try {
+    const r = await invoke("popup_translate_selection");
+    out.textContent = r.result_text;
+    document.getElementById("add").addEventListener("click", async () => {
+      await invoke("add_vocab_cmd", { v: { headword: r.source_text, source: "popup", topicIds: [] } });
+      out.textContent = "✔ Saved to study list.\n" + r.result_text;
+    });
+    document.getElementById("copy").addEventListener("click", () => navigator.clipboard.writeText(r.result_text));
+  } catch (e) {
+    out.textContent = "Error: " + e;
+  }
+</script>
+</body>
+</html>

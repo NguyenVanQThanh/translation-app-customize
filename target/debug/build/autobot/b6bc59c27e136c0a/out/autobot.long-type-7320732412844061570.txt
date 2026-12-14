@@ -1,0 +1,1 @@
+Result<Pin<Box<dyn futures_core::stream::Stream<Item = Result<std::string::String, anyhow::Error>> + Send>>, anyhow::Error>
