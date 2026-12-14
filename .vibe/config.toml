@@ -1,0 +1,84 @@
+# Project-local Vibe config — D:\Code\translation-app-customize
+# Loaded only when this folder is trusted (`/trusted-folders`).
+
+# Semantic memory layer (Mem0) on top of the file-based memory in MEMORY.md.
+# Official Mem0 MCP server (mem0ai/mem0-mcp, PyPI: mem0-mcp-server), stdio.
+# MEM0_API_KEY is NOT stored here — it is inherited from ~/.vibe/.env
+# (add `MEM0_API_KEY=m0-...` there yourself; Vibe loads .env into the
+# environment on startup, and stdio children inherit it).
+[[mcp_servers]]
+name = "mem0"
+transport = "stdio"
+command = "uvx"
+args = ["mem0-mcp-server"]
+
+[mcp_servers.env]
+MEM0_DEFAULT_USER_ID = "translation-app-customize"
+MEM0_DEFAULT_AGENT_ID = "vibe"
+
+# --- Secret protection: agents must never read real key files ---
+# File tools: denylist = always denied (checked before allowlist).
+# .env.example / .env.sample stay readable on purpose.
+[tools.read_file]
+denylist = [
+  "**/.env",
+  "**/.env.local",
+  "**/.env.*.local",
+  "**/.env.development",
+  "**/.env.production",
+  "**/.env.staging",
+  "**/.env.test",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "**/credentials*",
+  "**/secrets*",
+]
+
+[tools.edit]
+denylist = [
+  "**/.env",
+  "**/.env.local",
+  "**/.env.*.local",
+  "**/.env.development",
+  "**/.env.production",
+  "**/.env.staging",
+  "**/.env.test",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "**/credentials*",
+  "**/secrets*",
+]
+
+[tools.write_file]
+denylist = [
+  "**/.env",
+  "**/.env.local",
+  "**/.env.*.local",
+  "**/.env.development",
+  "**/.env.production",
+  "**/.env.staging",
+  "**/.env.test",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "**/credentials*",
+  "**/secrets*",
+]
+
+# Shell readers (cat/grep/...) require file-scoped approval on these patterns.
+sensitive_file_patterns = [
+  "**/.env",
+  "**/.env.local",
+  "**/.env.*.local",
+  "**/.env.development",
+  "**/.env.production",
+  "**/.env.staging",
+  "**/.env.test",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "**/credentials*",
+  "**/secrets*",
+]

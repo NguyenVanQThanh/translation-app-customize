@@ -1,0 +1,20 @@
+# Memory-bank security config (NOT a credentials file)
+# Holds integrity hash keys for the remote brain sync. Real tokens/PATs live
+# only in your git credential helper or ~/.vibe/.env — never in this repo.
+
+[integrity]
+algo = "sha256"                 # hash algorithm for the memory index key
+index_file = "memory-bank/INDEX.md"
+# SHA-256 key of INDEX.md at last verified sync (updated 2026-12-11):
+index_sha256 = "66e3f8416924a12e59e1944cbc710397405b703726a885f293a2c787765ca69b"
+md5_fallback = "5a29c853a19e639928bf5f5a7a27d957"
+
+[remote]
+# Set MEMORY_BRAIN_REPO env var or fill this in; e.g.
+# https://github.com/<you>/second-memory-brain.git
+repo_env = "MEMORY_BRAIN_REPO"
+branch = "translation-app-customize"
+
+[rules]
+verify_on_pull = true           # refuse merge if remote index hash mismatches
+update_on_push = true           # recompute and store new index_sha256 after push

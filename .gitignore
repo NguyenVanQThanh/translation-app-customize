@@ -1,0 +1,32 @@
+# --- Real key / secret files: never commit ---
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.staging
+.env.test
+!/.env.example
+!/.env.sample
+!/.env.template
+*.pem
+*.key
+id_rsa*
+credentials*
+secrets*
+
+# --- Local tooling / caches ---
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+.vibe/logs/
+
+# --- Independent remote memory brain (no git submodule) ---
+memory-bank/
+
+# --- Python / ML / Jupyter ---
+.venv/
+venv/
+.ipynb_checkpoints/
+*.egg-info/
