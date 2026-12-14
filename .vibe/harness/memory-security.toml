@@ -6,7 +6,7 @@
 algo = "sha256"                 # hash algorithm for the memory index key
 index_file = "memory-bank/INDEX.md"
 # SHA-256 key of INDEX.md at last verified sync (updated 2026-12-11):
-index_sha256 = "6f3b17c7588874d10c85103e141f32e208dac91c888bb90fff5e014d952c370a"
+index_sha256 = "22d49b8f0b6a5aa158c1772777fe28b16401483db6576119ff3fe1c373581372"
 md5_fallback = "5a29c853a19e639928bf5f5a7a27d957"
 
 [remote]
