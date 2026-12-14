@@ -30,3 +30,6 @@ memory-bank/
 venv/
 .ipynb_checkpoints/
 *.egg-info/
+
+# --- Rust build artifacts ---
+target/
