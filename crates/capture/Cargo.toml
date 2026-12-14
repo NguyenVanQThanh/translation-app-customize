@@ -1,17 +1,27 @@
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 [package]
 name = "capture"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
-# Windows-only crate: global text-selection capture (UIA -> clipboard fallback).
-# On non-Windows targets it compiles to stubs so the workspace still builds on CI.
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+
+# Windows-only dependencies: global text-selection capture (UIA -> Win32 -> clipboard fallback),
+# cursor positioning, global hotkey, and Windows Run-at-Startup registry helpers.
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.25"
 global-hotkey = "0.7"
 arboard = "3"
-anyhow.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+] }
 
 [lib]
 path = "src/lib.rs"

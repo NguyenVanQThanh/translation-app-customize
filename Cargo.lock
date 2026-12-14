@@ -511,7 +511,9 @@ dependencies = [
  "anyhow",
  "arboard",
  "global-hotkey",
+ "tokio",
  "uiautomation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

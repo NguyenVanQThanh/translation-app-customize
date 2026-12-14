@@ -1,4 +1,4 @@
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 # Workspace root for the translation & vocabulary learning app (v1.0).
 
 [workspace]
@@ -6,7 +6,7 @@ resolver = "2"
 members = ["crates/core", "crates/capture", "crates/autobot", "src-tauri"]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]

@@ -21,26 +21,23 @@
       {
         "label": "popup",
         "title": "Quick Translate",
-        "width": 380,
-        "height": 260,
+        "url": "popup.html",
+        "width": 410,
+        "height": 310,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
         "alwaysOnTop": true,
         "visible": false,
         "skipTaskbar": true
       }
     ],
-    "trayIcon": {
-      "iconPath": "icons/icon.png",
-      "menuOnLeftClick": false
-    },
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' https://api.mistral.ai http://127.0.0.1:*"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/icon.png"]
+    "icon": ["icons/icon.ico", "icons/icon.png"]
   }
 }

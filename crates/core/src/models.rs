@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Data models shared across crates. Field names mirror the DB schema (migrations/0001_init.sql).
 
 use chrono::{DateTime, Utc};
@@ -41,6 +41,10 @@ pub struct Vocab {
     pub updated_at: DateTime<Utc>,
 }
 
+fn default_vocab_source() -> String {
+    "manual".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewVocab {
     pub headword: String,
@@ -51,8 +55,34 @@ pub struct NewVocab {
     pub translation_vi: Option<String>,
     pub example_en: Option<String>,
     pub example_vi: Option<String>,
+    #[serde(default = "default_vocab_source")]
     pub source: String,
+    #[serde(default, alias = "topicIds")]
     pub topic_ids: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct WordnetEntry {
+    pub id: i32,
+    pub headword: String,
+    pub lemma: String,
+    pub pos: String,
+    pub pronunciation: Option<String>,
+    pub definition_en: String,
+    pub synonyms: Option<String>,
+    pub antonyms: Option<String>,
+    pub example_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PopupPayload {
+    pub source_text: String,
+    pub en_en: Option<String>,
+    pub en_vi: Option<String>,
+    pub pronunciation: Option<String>,
+    pub pos: Option<String>,
+    pub example_en: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]

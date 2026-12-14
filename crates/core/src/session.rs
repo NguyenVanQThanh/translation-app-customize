@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Conversation session lifecycle (plan §3.2):
 //!   1. start_session — user picks difficulty, AI proposes 1..N missions
 //!   2. track missions during the chat; all achieved -> AI suggests ending
@@ -65,8 +65,70 @@ pub fn parse_difficulty(s: Option<&str>) -> Option<Difficulty> {
     }
 }
 
+/// Parse numbered mission lines (`N. <title> — <description>`) from an LLM reply,
+/// ignoring conversational preambles/greetings and falling back gracefully.
+pub fn parse_proposed_missions(reply: &str, count: usize) -> Vec<(String, Option<String>)> {
+    let mut parsed = Vec::new();
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Match leading digits followed by `.` or `)`
+        let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let after_num = &trimmed[digits_len..];
+        let body = if let Some(rest) = after_num.strip_prefix('.').or_else(|| after_num.strip_prefix(')')) {
+            rest.trim()
+        } else {
+            continue;
+        };
+        if body.is_empty() {
+            continue;
+        }
+        // Split title and description on ` — `, ` - `, or `: `
+        let (title, desc) = body
+            .split_once(" — ")
+            .or_else(|| body.split_once(" - "))
+            .or_else(|| body.split_once(": "))
+            .map(|(t, d)| (t.trim().to_string(), Some(d.trim().to_string())))
+            .unwrap_or_else(|| (body.to_string(), None));
+        parsed.push((title, desc));
+        if parsed.len() >= count {
+            break;
+        }
+    }
+    if parsed.is_empty() {
+        parsed.push(("Free conversation".to_string(), Some("Practice speaking naturally on the topic".to_string())));
+    }
+    parsed
+}
+
+/// Extract a JSON object from an LLM reply, stripping markdown code fences if present.
+pub fn extract_json_object(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
+        .ok()
+        .filter(|v| v.is_object())
+}
+
 /// Start a session: create the conversation row, ask the provider for missions,
 /// persist them, and return the missions.
+/// 1. Insert the conversation row in Postgres.
+/// 2. Request N missions from `ChatProvider` matching chosen difficulty.
+/// 3. Parse numbered mission lines and persist into `session_missions` + `messages`.
 pub async fn start_session(
     pool: &sqlx::PgPool,
     provider: &dyn ChatProvider,
@@ -74,8 +136,11 @@ pub async fn start_session(
     difficulty: Option<Difficulty>,
     topic_hint: Option<&str>,
 ) -> anyhow::Result<(Conversation, Vec<SessionMission>)> {
+    // 1. Create conversation row.
     let diff_str = difficulty.map(|d| d.as_str());
     let conv_id = db::start_conversation(pool, mode, diff_str, provider.name(), provider.model()).await?;
+
+    // 2. Request missions from provider.
     let reply = if let Some(d) = difficulty {
         provider
             .complete(&[ChatMessage {
@@ -87,20 +152,11 @@ pub async fn start_session(
     } else {
         "(no difficulty chosen)".into()
     };
-    // Parse "N. title — description" lines into missions; fall back to a single generic mission.
-    let titles: Vec<String> = reply
-        .lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            if l.is_empty() {
-                return None;
-            }
-            Some(l.to_string())
-        })
-        .take(difficulty.map(|d| d.mission_count()).unwrap_or(1))
-        .collect();
-    let titles = if titles.is_empty() { vec!["Free conversation".to_string()] } else { titles };
-    db::add_missions(pool, conv_id, &titles).await?;
+
+    // 3. Parse numbered missions and persist them along with the initial assistant message.
+    let expected = difficulty.map(|d| d.mission_count()).unwrap_or(1);
+    let parsed_missions = parse_proposed_missions(&reply, expected);
+    db::add_missions_detailed(pool, conv_id, &parsed_missions).await?;
     db::add_message(pool, conv_id, "assistant", &reply, None).await?;
     let missions = db::list_missions(pool, conv_id).await?;
     let conv = sqlx::query_as::<_, Conversation>("SELECT * FROM conversations WHERE id = $1")
@@ -111,12 +167,16 @@ pub async fn start_session(
 }
 
 /// End a session: persist ended_reason and generate + store the AI review report.
+/// 1. Load full transcript and missions from Postgres.
+/// 2. Call `ChatProvider` to generate structured JSON review (extracting fenced JSON if needed).
+/// 3. Mark conversation ended and save `session_reviews` row.
 pub async fn end_session(
     pool: &sqlx::PgPool,
     provider: &dyn ChatProvider,
     conversation_id: i32,
     reason: EndedReason,
 ) -> anyhow::Result<()> {
+    // 1. Load transcript and missions.
     let messages = db::list_messages(pool, conversation_id).await?;
     let transcript = messages
         .iter()
@@ -125,6 +185,7 @@ pub async fn end_session(
         .join("\n");
     let missions = db::list_missions(pool, conversation_id).await?;
 
+    // 2. Generate and parse structured JSON review.
     let review_json = if transcript.is_empty() {
         json!({"summary": "Empty session", "missions_result": {}})
     } else {
@@ -132,9 +193,10 @@ pub async fn end_session(
             .complete(&[ChatMessage { role: "system".into(), content: review_report_prompt(&transcript, &missions) }])
             .await
             .unwrap_or_else(|e| format!("{{\"error\": \"review generation failed: {e}\"}}"));
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({"summary": raw}))
+        extract_json_object(&raw).unwrap_or_else(|| json!({"summary": raw}))
     };
 
+    // 3. Persist ended_reason and review.
     let reason_str = match reason {
         EndedReason::VoiceCommand => "voice_command",
         EndedReason::AllMissionsDone => "all_missions_done",
@@ -199,5 +261,24 @@ mod tests {
         let p = review_report_prompt("user: hi", &[]);
         assert!(p.contains("user: hi"));
         assert!(p.contains("missions_result"));
+    }
+
+    #[test]
+    fn parses_numbered_missions_skipping_preamble() {
+        let reply = "Sure! Here are your tasks:\n1. Greeting — Say hello\n2. Order — Pick a drink\n3. Pay - Ask for the bill\n4. Tip: Leave a tip\n5. Bye — Say goodbye\nLet's begin!";
+        let parsed = parse_proposed_missions(reply, 5);
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].0, "Greeting");
+        assert_eq!(parsed[0].1.as_deref(), Some("Say hello"));
+        assert_eq!(parsed[2].0, "Pay");
+        assert_eq!(parsed[3].0, "Tip");
+    }
+
+    #[test]
+    fn extracts_json_from_fenced_block() {
+        let raw = "Here is the review:\n```json\n{\"summary\":\"Good\",\"strengths\":\"Fluent\"}\n```";
+        let obj = extract_json_object(raw).unwrap();
+        assert_eq!(obj["summary"], "Good");
+        assert_eq!(obj["strengths"], "Fluent");
     }
 }

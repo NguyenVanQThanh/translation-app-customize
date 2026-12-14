@@ -1,37 +1,148 @@
 <!doctype html>
-<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe -->
-<!-- Quick-translate popup window (always-on-top). Shows translation of the current
-     selection and actions: add to study list, copy. -->
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity -->
+<!-- Quick-translate popup window (always-on-top, near cursor). Shows WordNet EN-EN + EN->VI
+     translation and actions: add to study list (with topic), pronounce, copy, explain in chat. -->
 <html lang="en">
-<head><meta charset="UTF-8" /><title>Quick Translate</title>
-<style>
-  body { margin: 0; font: 13px/1.4 system-ui, sans-serif; background: #1c2129; color: #e8eaed; }
-  #root { padding: 10px; }
-  button { margin: 4px 4px 0 0; padding: 4px 10px; border-radius: 6px; border: 1px solid #444; background: #14171c; color: #e8eaed; cursor: pointer; }
-  button.primary { background: #4f8cff; border: 0; }
-  #out { white-space: pre-wrap; }
-</style>
+<head>
+  <meta charset="UTF-8" />
+  <title>Quick Translate</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 13px/1.45 system-ui, sans-serif; background: #1c2129; color: #e8eaed; border: 1px solid #2e3744; height: 100vh; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; background: #14171c; border-bottom: 1px solid #2e3744; -webkit-app-region: drag; }
+    header span { font-weight: 600; font-size: 12.5px; color: #9ecbff; }
+    header button { -webkit-app-region: no-drag; background: transparent; border: 0; color: #9aa4b2; cursor: pointer; font-size: 15px; padding: 0 4px; }
+    #root { padding: 10px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    input, select, button { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #353f4e; background: #14171c; color: #e8eaed; }
+    input { flex: 1; min-width: 140px; }
+    button { cursor: pointer; }
+    button.primary { background: #4f8cff; border-color: #4f8cff; color: #fff; font-weight: 500; }
+    .box { background: #14171c; border: 1px solid #2e3744; border-radius: 6px; padding: 7px 9px; white-space: pre-wrap; font-size: 12.5px; }
+    .label { font-size: 11px; color: #9aa4b2; text-transform: uppercase; letter-spacing: 0.4px; }
+    #status { font-size: 12px; color: #7ee7b8; min-height: 16px; }
+  </style>
 </head>
 <body>
-<div id="root">
-  <div id="out">Translating…</div>
-  <button class="primary" id="add">Add to study list</button>
-  <button id="copy">Copy</button>
-</div>
-<script type="module">
-  import { invoke } from "@tauri-apps/api/core";
-  const out = document.getElementById("out");
-  try {
-    const r = await invoke("popup_translate_selection");
-    out.textContent = r.result_text;
-    document.getElementById("add").addEventListener("click", async () => {
-      await invoke("add_vocab_cmd", { v: { headword: r.source_text, source: "popup", topicIds: [] } });
-      out.textContent = "✔ Saved to study list.\n" + r.result_text;
+  <header>
+    <span>Quick Translate (Ctrl+Shift+D)</span>
+    <button id="close-btn" title="Close (Esc)">&times;</button>
+  </header>
+  <div id="root">
+    <div class="row">
+      <input id="phrase-input" placeholder="Word or phrase…" />
+      <button id="go-btn">Translate</button>
+    </div>
+    <div id="en-box" class="box"><div class="label">EN–EN (WordNet)</div><div id="en-out">—</div></div>
+    <div id="vi-box" class="box"><div class="label">EN → VI</div><div id="vi-out">—</div></div>
+    <div class="row">
+      <select id="topic-select"><option value="">No topic</option></select>
+      <button class="primary" id="add-btn">+ Study List</button>
+    </div>
+    <div class="row">
+      <button id="pronounce-btn">🔊 Pronounce</button>
+      <button id="copy-btn">📋 Copy</button>
+      <button id="explain-btn">💬 Explain in Chat</button>
+    </div>
+    <div id="status"></div>
+  </div>
+  <script type="module">
+    import { invoke } from "@tauri-apps/api/core";
+    import { listen } from "@tauri-apps/api/event";
+
+    const phraseInput = document.getElementById("phrase-input");
+    const enOut = document.getElementById("en-out");
+    const viOut = document.getElementById("vi-out");
+    const topicSel = document.getElementById("topic-select");
+    const statusEl = document.getElementById("status");
+
+    let currentPayload = { source_text: "", en_en: null, en_vi: null };
+
+    async function loadTopics() {
+      try {
+        const [topics] = await invoke("topics_cmd");
+        topicSel.innerHTML = `<option value="">No topic</option>` +
+          topics.map((t) => `<option value="${t.id}">${t.icon ?? ""} ${t.name}</option>`).join("");
+      } catch {}
+    }
+
+    function renderPayload(p) {
+      currentPayload = p || { source_text: "" };
+      phraseInput.value = currentPayload.source_text || "";
+      enOut.textContent = currentPayload.en_en || (currentPayload.error ? currentPayload.error : "No WordNet entry");
+      viOut.textContent = currentPayload.en_vi || "—";
+      statusEl.textContent = "";
+    }
+
+    async function manualTranslate() {
+      const text = phraseInput.value.trim();
+      if (!text) return;
+      statusEl.textContent = "Translating…";
+      try {
+        const p = await invoke("popup_translate_manual", { text });
+        renderPayload(p);
+      } catch (e) {
+        statusEl.textContent = "Error: " + e;
+      }
+    }
+
+    document.getElementById("close-btn").addEventListener("click", () => invoke("hide_popup_cmd"));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") invoke("hide_popup_cmd");
     });
-    document.getElementById("copy").addEventListener("click", () => navigator.clipboard.writeText(r.result_text));
-  } catch (e) {
-    out.textContent = "Error: " + e;
-  }
-</script>
+    document.getElementById("go-btn").addEventListener("click", manualTranslate);
+    phraseInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") manualTranslate();
+    });
+
+    document.getElementById("add-btn").addEventListener("click", async () => {
+      const headword = (phraseInput.value || currentPayload.source_text || "").trim();
+      if (!headword) return;
+      const tid = topicSel.value ? [Number(topicSel.value)] : [];
+      try {
+        await invoke("add_vocab_cmd", {
+          v: {
+            headword,
+            definition_en: currentPayload.en_en || null,
+            translation_vi: currentPayload.en_vi || null,
+            source: "popup",
+            topic_ids: tid,
+          },
+        });
+        statusEl.textContent = "✔ Saved to study list.";
+      } catch (e) {
+        statusEl.textContent = "Save failed: " + e;
+      }
+    });
+
+    document.getElementById("pronounce-btn").addEventListener("click", () => {
+      const text = (phraseInput.value || currentPayload.source_text || "").trim();
+      if (!text || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "en-US";
+      window.speechSynthesis.speak(u);
+    });
+
+    document.getElementById("copy-btn").addEventListener("click", () => {
+      const text = [currentPayload.en_vi, currentPayload.en_en].filter(Boolean).join("\n");
+      if (text) {
+        navigator.clipboard.writeText(text);
+        statusEl.textContent = "Copied!";
+      }
+    });
+
+    document.getElementById("explain-btn").addEventListener("click", () => {
+      const phrase = (phraseInput.value || currentPayload.source_text || "").trim();
+      if (phrase) invoke("open_explain_in_chat_cmd", { phrase });
+    });
+
+    await listen("popup-data", (ev) => renderPayload(ev.payload));
+    await loadTopics();
+    try {
+      const last = await invoke("get_last_popup_cmd");
+      if (last && (last.source_text || last.error)) renderPayload(last);
+    } catch {}
+  </script>
 </body>
 </html>

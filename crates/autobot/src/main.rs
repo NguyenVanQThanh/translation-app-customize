@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Autobot — drives end-to-end checks per phase (plan §8.2).
 //!
 //! On a real Windows desktop the UI-level driving (tauri-driver/enigo/uiautomation
@@ -14,7 +14,7 @@ use app_core::chat::{ChatMessage, ChatProvider, StubProvider};
 use app_core::db;
 use app_core::models::{Difficulty, EndedReason, NewVocab};
 use app_core::session;
-use app_core::translate::{MockProvider, TranslationProvider};
+use app_core::translate::{HybridProvider, MockProvider, TranslationProvider};
 use futures_util::StreamExt;
 
 #[derive(Parser)]
@@ -78,6 +78,13 @@ async fn main() -> anyhow::Result<()> {
             run_case(&mut cases, "translate.lookup_en_en", || async {
                 let r = MockProvider.lookup_en_en("order").await?.context("no result")?;
                 Ok(r.result_text)
+            })
+            .await;
+            run_case(&mut cases, "translate.wordnet_db", || async {
+                let hp = HybridProvider::new(pool.clone(), String::new());
+                let r1 = hp.lookup_en_en("ubiquitous").await?.context("ubiquitous missing in wordnet_entries")?;
+                let r2 = hp.lookup_en_en("compatible").await?.context("compatible missing in wordnet_entries")?;
+                Ok(format!("{} | {}", r1.result_text.lines().next().unwrap_or(""), r2.result_text.lines().next().unwrap_or("")))
             })
             .await;
             run_case(&mut cases, "translate.en_vi", || async {
@@ -157,6 +164,8 @@ async fn main() -> anyhow::Result<()> {
             run_case(&mut cases, "session.start_with_missions", || async {
                 let (_c, missions) =
                     session::start_session(&pool, &provider, "text", Some(Difficulty::Hard), Some("IELTS")).await?;
+                anyhow::ensure!(missions.len() == 5, "expected 5 missions for Hard, got {}", missions.len());
+                db::set_mission_status(&pool, missions[0].id, "achieved").await?;
                 Ok(format!("{} missions proposed", missions.len()))
             })
             .await;
@@ -168,13 +177,12 @@ async fn main() -> anyhow::Result<()> {
             })
             .await;
             run_case(&mut cases, "session.end_saves_review", || async {
-                let (_c, _m) = session::start_session(&pool, &provider, "text", Some(Difficulty::Easy), None).await?;
-                let (cid,): (i32,) = sqlx::query_as("SELECT id FROM conversations ORDER BY id DESC LIMIT 1")
-                    .fetch_one(&pool)
-                    .await?;
-                session::end_session(&pool, &provider, cid, EndedReason::VoiceCommand).await?;
+                let (c, _m) = session::start_session(&pool, &provider, "text", Some(Difficulty::Easy), None).await?;
+                session::end_session(&pool, &provider, c.id, EndedReason::VoiceCommand).await?;
                 let reviews = db::list_reviews(&pool).await?;
-                Ok(format!("ended_reason=voice_command, reviews_total={}", reviews.len()))
+                let rev = reviews.iter().find(|r| r.conversation_id == c.id).context("review missing")?;
+                anyhow::ensure!(rev.summary.is_some() && rev.strengths.is_some() && rev.missions_result.is_some(), "structured review fields missing");
+                Ok(format!("ended_reason=voice_command, review_id={}, reviews_total={}", rev.id, reviews.len()))
             })
             .await;
             run_case(&mut cases, "chat.stream_first_token", || async {

@@ -1,6 +1,8 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Postgres access layer (sqlx, dynamic queries so the crate compiles without a live DB).
-//! 1. run_migrations — 2. pool — 3. vocab CRUD — 4. stats — 5. sessions/conversations.
+//! 1. run_migrations — 2. pool — 3. vocab & mindmap CRUD — 4. stats — 5. sessions/conversations — 6. settings.
+
+use std::time::Duration;
 
 use anyhow::Context;
 use sqlx::postgres::PgPoolOptions;
@@ -16,6 +18,7 @@ pub async fn connect(database_url: Option<&str>) -> anyhow::Result<PgPool> {
         .context("DATABASE_URL is not set (see .env.example)")?;
     PgPoolOptions::new()
         .max_connections(5)
+        .acquire_timeout(Duration::from_secs(4))
         .connect(&url)
         .await
         .context("failed to connect to Postgres")
@@ -28,16 +31,31 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     migrator.run(pool).await.context("migrations failed")
 }
 
-// --- 3. vocab CRUD ---
+// --- 3. vocab & mindmap CRUD ---
 
+/// Upsert a vocabulary word and attach it to any selected mindmap topics.
+/// 1. Normalize headword and upsert into `vocab` on case-insensitive headword.
+/// 2. Attach each topic id into `vocab_topics` idempotently.
 pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
+    // 1. Normalize headword and upsert into `vocab`.
+    let hw = v.headword.trim();
+    anyhow::ensure!(!hw.is_empty(), "headword cannot be empty");
     let row: (i32,) = sqlx::query_as(
         r#"INSERT INTO vocab (headword, lemma, pos, pronunciation, definition_en, translation_vi,
-                                   example_en, example_vi, source)
+                              example_en, example_vi, source)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-           ON CONFLICT DO NOTHING RETURNING id"#,
+           ON CONFLICT ((lower(headword))) DO UPDATE SET
+               lemma = COALESCE(EXCLUDED.lemma, vocab.lemma),
+               pos = COALESCE(EXCLUDED.pos, vocab.pos),
+               pronunciation = COALESCE(EXCLUDED.pronunciation, vocab.pronunciation),
+               definition_en = COALESCE(EXCLUDED.definition_en, vocab.definition_en),
+               translation_vi = COALESCE(EXCLUDED.translation_vi, vocab.translation_vi),
+               example_en = COALESCE(EXCLUDED.example_en, vocab.example_en),
+               example_vi = COALESCE(EXCLUDED.example_vi, vocab.example_vi),
+               updated_at = now()
+           RETURNING id"#,
     )
-    .bind(&v.headword)
+    .bind(hw)
     .bind(&v.lemma)
     .bind(&v.pos)
     .bind(&v.pronunciation)
@@ -46,10 +64,10 @@ pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
     .bind(&v.example_en)
     .bind(&v.example_vi)
     .bind(&v.source)
-    .fetch_optional(pool)
-    .await?
-    .context("word already exists")?;
-    // Attach to topics (idempotent).
+    .fetch_one(pool)
+    .await?;
+
+    // 2. Attach to topics idempotently.
     for tid in &v.topic_ids {
         sqlx::query("INSERT INTO vocab_topics (vocab_id, topic_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
             .bind(row.0)
@@ -60,13 +78,32 @@ pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
     Ok(row.0)
 }
 
+pub async fn delete_vocab(pool: &PgPool, vocab_id: i32) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vocab WHERE id = $1")
+        .bind(vocab_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn search_vocab(pool: &PgPool, q: &str, topic_id: Option<i32>) -> anyhow::Result<Vec<Vocab>> {
-    let rows = match topic_id {
-        Some(tid) => sqlx::query_as::<_, Vocab>(
+    let q = q.trim();
+    let rows = match (topic_id, q.is_empty()) {
+        (Some(tid), true) => sqlx::query_as::<_, Vocab>(
+            r#"SELECT v.* FROM vocab v
+               JOIN vocab_topics vt ON vt.vocab_id = v.id
+               WHERE vt.topic_id = $1
+               ORDER BY v.headword LIMIT 100"#,
+        )
+        .bind(tid)
+        .fetch_all(pool)
+        .await?,
+        (Some(tid), false) => sqlx::query_as::<_, Vocab>(
             r#"SELECT v.* FROM vocab v
                JOIN vocab_topics vt ON vt.vocab_id = v.id
                WHERE vt.topic_id = $2
-                 AND (v.headword ILIKE $1 OR to_tsvector('english', coalesce(v.definition_en,'')) @@ plainto_tsquery('english', $3))
+                 AND (v.headword ILIKE $1 OR v.translation_vi ILIKE $1
+                      OR to_tsvector('english', coalesce(v.definition_en,'')) @@ plainto_tsquery('english', $3))
                ORDER BY v.headword LIMIT 100"#,
         )
         .bind(format!("%{q}%"))
@@ -74,9 +111,14 @@ pub async fn search_vocab(pool: &PgPool, q: &str, topic_id: Option<i32>) -> anyh
         .bind(q)
         .fetch_all(pool)
         .await?,
-        None => sqlx::query_as::<_, Vocab>(
+        (None, true) => sqlx::query_as::<_, Vocab>(
+            "SELECT * FROM vocab ORDER BY updated_at DESC, headword LIMIT 100",
+        )
+        .fetch_all(pool)
+        .await?,
+        (None, false) => sqlx::query_as::<_, Vocab>(
             r#"SELECT * FROM vocab
-               WHERE headword ILIKE $1
+               WHERE headword ILIKE $1 OR translation_vi ILIKE $1
                   OR to_tsvector('english', coalesce(headword,'') || ' ' || coalesce(definition_en,'')) @@ plainto_tsquery('english', $2)
                ORDER BY headword LIMIT 100"#,
         )
@@ -92,8 +134,64 @@ pub async fn list_topics(pool: &PgPool) -> anyhow::Result<Vec<Topic>> {
     Ok(sqlx::query_as::<_, Topic>("SELECT * FROM topics ORDER BY sort_order, id").fetch_all(pool).await?)
 }
 
+pub async fn create_topic(
+    pool: &PgPool,
+    name: &str,
+    parent_id: Option<i32>,
+    icon: Option<&str>,
+    color: Option<&str>,
+) -> anyhow::Result<Topic> {
+    let row = sqlx::query_as::<_, Topic>(
+        "INSERT INTO topics (name, parent_id, icon, color) VALUES ($1, $2, $3, $4) RETURNING *",
+    )
+    .bind(name.trim())
+    .bind(parent_id)
+    .bind(icon)
+    .bind(color)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn delete_topic(pool: &PgPool, id: i32) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM topics WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn list_topic_links(pool: &PgPool) -> anyhow::Result<Vec<TopicLink>> {
     Ok(sqlx::query_as::<_, TopicLink>("SELECT * FROM topic_links ORDER BY id").fetch_all(pool).await?)
+}
+
+pub async fn create_topic_link(
+    pool: &PgPool,
+    from_topic: i32,
+    to_topic: i32,
+    relation: &str,
+) -> anyhow::Result<TopicLink> {
+    anyhow::ensure!(from_topic != to_topic, "cannot link a topic to itself");
+    let row = sqlx::query_as::<_, TopicLink>(
+        r#"INSERT INTO topic_links (from_topic, to_topic, relation)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (from_topic, to_topic) DO UPDATE SET relation = EXCLUDED.relation
+           RETURNING *"#,
+    )
+    .bind(from_topic)
+    .bind(to_topic)
+    .bind(relation.trim())
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn delete_topic_link(pool: &PgPool, id: i32) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM topic_links WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 // --- 4. dashboard stats ---
@@ -112,6 +210,24 @@ pub async fn dashboard_stats(pool: &PgPool) -> anyhow::Result<DashboardStats> {
     let (conversations_ended,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM conversations WHERE status = 'ended'").fetch_one(pool).await?;
     Ok(DashboardStats { vocab_count, exercises_done, exercises_pending, total_usage_sec, conversations_ended })
+}
+
+pub async fn start_app_session(pool: &PgPool) -> anyhow::Result<i32> {
+    let (id,): (i32,) = sqlx::query_as(
+        "INSERT INTO app_sessions (started_at, active_sec) VALUES (now(), 0) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn update_app_session(pool: &PgPool, session_id: i32, active_sec: i32) -> anyhow::Result<()> {
+    sqlx::query("UPDATE app_sessions SET ended_at = now(), active_sec = $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(active_sec)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn record_app_session(pool: &PgPool, active_sec: i32) -> anyhow::Result<i32> {
@@ -162,16 +278,28 @@ pub async fn list_messages(pool: &PgPool, conversation_id: i32) -> anyhow::Resul
     .await?)
 }
 
-pub async fn add_missions(pool: &PgPool, conversation_id: i32, titles: &[String]) -> anyhow::Result<()> {
-    for (i, t) in titles.iter().enumerate() {
-        sqlx::query("INSERT INTO session_missions (conversation_id, seq, title, status) VALUES ($1,$2,$3,'pending') ON CONFLICT DO NOTHING")
-            .bind(conversation_id)
-            .bind((i + 1) as i32)
-            .bind(t)
-            .execute(pool)
-            .await?;
+pub async fn add_missions_detailed(
+    pool: &PgPool,
+    conversation_id: i32,
+    missions: &[(String, Option<String>)],
+) -> anyhow::Result<()> {
+    for (i, (title, desc)) in missions.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO session_missions (conversation_id, seq, title, description, status) VALUES ($1,$2,$3,$4,'pending') ON CONFLICT DO NOTHING",
+        )
+        .bind(conversation_id)
+        .bind((i + 1) as i32)
+        .bind(title)
+        .bind(desc)
+        .execute(pool)
+        .await?;
     }
     Ok(())
+}
+
+pub async fn add_missions(pool: &PgPool, conversation_id: i32, titles: &[String]) -> anyhow::Result<()> {
+    let pairs: Vec<(String, Option<String>)> = titles.iter().map(|t| (t.clone(), None)).collect();
+    add_missions_detailed(pool, conversation_id, &pairs).await
 }
 
 pub async fn list_missions(pool: &PgPool, conversation_id: i32) -> anyhow::Result<Vec<SessionMission>> {
@@ -201,20 +329,51 @@ pub async fn end_conversation(pool: &PgPool, conversation_id: i32, reason: &str)
     Ok(())
 }
 
-pub async fn save_review(pool: &PgPool, conversation_id: i32, review: &serde_json::Value, provider: &str, model: &str) -> anyhow::Result<i32> {
+fn json_field_as_text(val: Option<&serde_json::Value>) -> Option<String> {
+    match val {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Array(arr)) => {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if items.is_empty() { None } else { Some(items.join("; ")) }
+        }
+        _ => None,
+    }
+}
+
+/// Persist an AI-generated review report for a finished conversation.
+/// 1. Normalize string or array fields (`strengths`, `weaknesses`, `suggested_next`).
+/// 2. Insert into `session_reviews` using the conversation's difficulty.
+pub async fn save_review(
+    pool: &PgPool,
+    conversation_id: i32,
+    review: &serde_json::Value,
+    provider: &str,
+    model: &str,
+) -> anyhow::Result<i32> {
+    // 1. Normalize JSON fields into DB columns.
+    let missions_result = review.get("missions_result").cloned().unwrap_or(serde_json::Value::Null);
+    let summary = json_field_as_text(review.get("summary"));
+    let strengths = json_field_as_text(review.get("strengths"));
+    let weaknesses = json_field_as_text(review.get("weaknesses"));
+    let new_vocabulary = review.get("new_vocabulary").cloned();
+    let suggested_next = json_field_as_text(review.get("suggested_next"));
+
+    // 2. Insert into `session_reviews` with contiguous $1..$9 parameters.
     let (id,): (i32,) = sqlx::query_as(
         r#"INSERT INTO session_reviews (conversation_id, difficulty, missions_result, summary, strengths, weaknesses, new_vocabulary, suggested_next, provider, model)
-           SELECT $1, c.difficulty, $3, $4, $5, $6, $7, $8, $9, $10 FROM conversations c WHERE c.id = $1
+           SELECT $1, c.difficulty, $2, $3, $4, $5, $6, $7, $8, $9 FROM conversations c WHERE c.id = $1
            RETURNING id"#,
     )
     .bind(conversation_id)
-    .bind(serde_json::Value::Null)
-    .bind(review.get("missions_result").cloned().unwrap_or(serde_json::Value::Null))
-    .bind(review.get("summary").and_then(|v| v.as_str()))
-    .bind(review.get("strengths").and_then(|v| v.as_str()))
-    .bind(review.get("weaknesses").and_then(|v| v.as_str()))
-    .bind(review.get("new_vocabulary").cloned())
-    .bind(review.get("suggested_next").and_then(|v| v.as_str()))
+    .bind(missions_result)
+    .bind(summary)
+    .bind(strengths)
+    .bind(weaknesses)
+    .bind(new_vocabulary)
+    .bind(suggested_next)
     .bind(provider)
     .bind(model)
     .fetch_one(pool)
@@ -276,4 +435,30 @@ pub async fn list_ielts_tests(pool: &PgPool, skill: Option<&str>) -> anyhow::Res
         None => sqlx::query_as::<_, IeltsTest>("SELECT * FROM ielts_tests ORDER BY id").fetch_all(pool).await?,
     };
     Ok(rows)
+}
+
+// --- 6. settings ---
+
+pub async fn get_settings(pool: &PgPool) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let rows: Vec<(String, serde_json::Value)> =
+        sqlx::query_as("SELECT key, value FROM settings ORDER BY key")
+            .fetch_all(pool)
+            .await?;
+    let mut map = serde_json::Map::new();
+    for (k, v) in rows {
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+pub async fn set_setting(pool: &PgPool, key: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO settings (key, value) VALUES ($1, $2)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"#,
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

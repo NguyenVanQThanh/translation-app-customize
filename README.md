@@ -1,6 +1,6 @@
 # translation-app-customize (v1.0)
 
-<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe -->
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity -->
 
 Local Windows desktop app for **EN–EN / EN–VI translation and vocabulary learning**:
 a dashboard monitor (vocab, usage time, exercises incl. IELTS-format reading/listening,
@@ -20,8 +20,9 @@ outbox behind an `EventBus` trait (brokers are for the future cloud version).
 ## Quick start (Windows)
 ```powershell
 cp .env.example .env          # then set MISTRAL_API_KEY
-docker compose up -d db       # Postgres on 127.0.0.1:5432 (migrations auto-applied)
-cargo tauri dev               # dashboard + tray; Ctrl+Shift+D = quick-translate popup
+docker compose up -d db       # Postgres on 127.0.0.1:5433 (migrations auto-applied)
+python scripts/import-wordnet.py   # optional: load full 155k+ Princeton WordNet EN-EN entries
+cargo tauri dev               # dashboard + tray; Ctrl+Shift+D = quick-translate popup; right-click tray -> Quit Translation App
 ```
 
 ## Testing
