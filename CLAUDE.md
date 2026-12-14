@@ -46,5 +46,6 @@ Working rules when doing agentic work in this repo:
 ## Coding standards
 
 - **Protected files** — never edit `.env*`/secrets/prod config (only `*.example|sample|template`).
+- **English only** — all source files, comments, docs, and commit messages in this repo are written in English.
 - **File headers** — every created/modified source file carries `createdAt`, `createdBy`, `updatedAt`, `updatedBy` in native comment syntax.
 - **Business handler comments** — functions with business logic get a numbered process list in the docstring + matching `// N.` markers in the body.

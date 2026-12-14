@@ -41,6 +41,9 @@ The full **pstack** harness source lives at `.claude/pstack/` (vendored from
 - **Never read or print real env files** (`.env`, `.env.local`, `.env.*.local`,
   `.env.development|production|staging|test`). Safe: `.env.example`,
   `.env.sample`, `.env.template`. If a real value is needed, ask the user.
+- **English only**: all source files, code comments, docs, commit messages,
+  and file contents are written in English. (User conversation may be
+  Vietnamese, but anything committed to the repo is English.)
 - **File headers**: created/modified source files carry `createdAt`,
   `createdBy`, `updatedAt`, `updatedBy` in native comment syntax.
 - **Business handlers**: numbered process list in the docstring + matching

@@ -12,6 +12,7 @@ trigger: always_on
 
 ## 2. Verification & Quality
 - **Verify before claiming done**: run the real scripts, tests, or git/hash checks after your final edit and report only directly observed results.
+- **English only**: all source files, code comments, docs, and commit messages in this repo are written in English.
 - **Source file headers**: created or modified source/script files must carry `createdAt`, `createdBy`, `updatedAt`, and `updatedBy` in native comment syntax.
 - **Business logic comments**: functions/handlers containing business logic must include a numbered process list in their docstring/header comment with matching `// N.` (or `# N.`) inline markers.
 - **Concise responses**: follow `CLAUDE.md` — keep replies tight with `Result`, `Changed files`, `Next`, `Notes` (omitting empty sections).
