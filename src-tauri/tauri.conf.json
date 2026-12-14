@@ -16,7 +16,7 @@
         "title": "Translation App — Dashboard",
         "width": 1200,
         "height": 800,
-        "visible": false
+        "visible": true
       },
       {
         "label": "popup",
