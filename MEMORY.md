@@ -27,10 +27,12 @@ Rules:
   - `.agents/` (Antigravity: `rules/project-harness.md`, `rules/model-routing.md` for Orchestrator/Neon/Carbon/Hydrogen, `skills/memory-sync/SKILL.md`)
 - Memory: `MEMORY.md` (in-repo) + Mem0 MCP (`.vibe/config.toml`) + `memory-bank/` (gitignored independent repo, branch `translation-app-customize`)
 - Session settings: reasoning effort per role in tool-scoped routing files; context window clamped to 250k–300k for all models
+- Domain: local Windows translation & vocabulary-learning app (EN↔VI / EN-EN) — plan at `docs/plan/v1.0-translation-app-plan.md`
 
 ## Checkpoints
 <!-- format: - [ ] YYYY-MM-DD HH:MM UTC — <what was done> — next step — by <agent/model> -->
 - [x] 2026-12-11 17:15 UTC — Cleaned `.vibe`/`.claude` Bazi leftovers, created `.agents/` Antigravity harness, decoupled `memory-bank/` (no submodule), synced SHA-256 index, and prepared initial commits — start Week 1 AIM-2 study artifacts — by Antigravity
+- [x] 2026-12-14 11:07 UTC — Cloned full harness from AIM-2-harvard into translation-app-customize, renamed repo refs, re-scoped domain to translation app, wrote v1.0 plan (`docs/plan/v1.0-translation-app-plan.md`) after stack research — next: start M1 (Rust workspace + Tauri v2 + Docker Postgres + sqlx schema) — by Mistral Vibe
 
 ## Related nodes (project map)
 <!-- format: - <area> → <path> — <one-line purpose> -->
@@ -39,9 +41,10 @@ Rules:
 - Vibe harness → `.vibe/harness/` & `.vibe/config.toml` — pstack summary, API-key routing, Mem0 MCP, memory security
 - Project rules → `AGENTS.md` / `CLAUDE.md`
 - Sync scripts → `scripts/memory-pull.sh` / `scripts/memory-push.sh`
-- Milestones → `docs/milestones/`
+- v1.0 plan → `docs/plan/v1.0-translation-app-plan.md` — architecture, stack, DB schema, milestones M1–M7 for the local translation/vocab app
 
 ## Decisions log
 <!-- format: - YYYY-MM-DD — decision — rationale -->
 - 2026-12-08 — Model split: glm-5.4 = orchestrator/project-level, mistral-large-4-0 = hard-module planning/testing, deepseek = routine; context clamp 250k–300k — user-defined routing for API-key sessions
 - 2026-12-11 — Added `.agents/` for Antigravity (Orchestrator/Neon High, Carbon, Neon, Hydrogen) and kept `memory-bank/` as a gitignored independent repo (no Git submodule) on branch `translation-app-customize` — avoids `.gitmodules` private URL leaks, avoids parent gitlink churn, and keeps `scripts/memory-*.sh` clean
+- 2026-12-14 — Repurposed repo from AIM-2 study to **local translation/vocab app v1.0**. Stack decision (researched): Rust + Tauri v2 (tray + dashboard + always-on-top popup), PostgreSQL-in-Docker via `sqlx` (cloud-ready schema), WordNet for EN-EN + LibreTranslate/Argos container for EN↔VI, Ollama local LLM with SSE streaming for AI chat, `uiautomation-rs`+`windows-rs`+`global-hotkey` hybrid for text capture; **no RabbitMQ/Kafka in v1.0** — in-process tokio event bus + Postgres outbox behind an `EventBus` trait, broker only for the future cloud version — rationale in `docs/plan/v1.0-translation-app-plan.md`

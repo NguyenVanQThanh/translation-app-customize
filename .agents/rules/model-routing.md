@@ -11,7 +11,7 @@ Scope: **Antigravity** sessions and subagents. (Vibe CLI uses `.vibe/harness/mod
 
 | Role | Model Tier | Antigravity Mapping | Use For |
 |---|---|---|---|
-| **Orchestrator / Planner** | **Gemini 4 Neon (High)** / Orchestrator | Plan Mode + Final Review (`Model: "inherit"`) | Multi-phase planning, architecture decisions, cross-module coordination, complex AIM-2 math/evaluation design, final sign-off. |
+| **Orchestrator / Planner** | **Gemini 4 Neon (High)** / Orchestrator | Plan Mode + Final Review (`Model: "inherit"`) | Multi-phase planning, architecture decisions, cross-module coordination, complex translation/NLP pipeline design, final sign-off. |
 | **Deep Engineering / Verifier** | **Gemini 4 Carbon** | Hard single-module work & adversarial review (`Model: "pro"`) | Complex PyTorch/ML pipelines, clinical NLP/multimodal experiments, deep debugging, benchmark & test verification. |
 | **Standard Execution** | **Gemini 4 Neon (Medium / Standard)** | Execution phase (`Model: "inherit"`) | Implementing approved plans, structured scripts/notebooks, clean refactors, documentation updates. |
 | **Fast Worker / Scout / Fan-out** | **Gemini 4 Hydrogen** | Lightweight subagents & batch runs (`Model: "flash"` / `"flash_lite"`) | Codebase scouting (`research` subagent), paper/lecture summaries, routine edits/renames, parallel batch work (`run_workflow`). |
@@ -22,7 +22,7 @@ Scope: **Antigravity** sessions and subagents. (Vibe CLI uses `.vibe/harness/mod
 2. **Execute at the right tier**:
    - Approved plan tasks without deep algorithmic ambiguity → **Neon** (execution phase).
    - Hard single-module code, model training/eval bugs, or adversarial review → **Carbon** (`pro`).
-   - High-volume scouting, summarizing AIM-2 papers, or repetitive edits → **Hydrogen** (`flash` / `flash_lite`).
+   - High-volume scouting, summarizing docs/papers, or repetitive edits → **Hydrogen** (`flash` / `flash_lite`).
 3. **Escalate on friction**:
    - Hydrogen worker stuck twice or producing fragile output → escalate to **Neon** or **Carbon**.
    - Single-module complexity or ambiguous evaluation metrics → **Carbon**.

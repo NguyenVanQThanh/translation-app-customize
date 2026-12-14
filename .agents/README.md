@@ -4,7 +4,7 @@ Project-local customization root for **Antigravity** in `translation-app-customi
 
 ## Layout
 
-- `rules/project-harness.md` — Always-on workspace rules: secret safety, verification standards, coding conventions, memory layers, and AIM-2 domain context.
+- `rules/project-harness.md` — Always-on workspace rules: secret safety, verification standards, coding conventions, memory layers, and translation-app domain context.
 - `rules/model-routing.md` — Always-on Antigravity model routing & subagent tiering (`Orchestrator / Neon High`, `Carbon`, `Neon`, `Hydrogen`) mapped to `invoke_subagent`, `run_workflow`, and plan/execution phases.
 - `skills/memory-sync/SKILL.md` — On-demand runbook for syncing the independent `memory-bank/` repository (non-submodule) and verifying its SHA-256 index integrity.
 

@@ -22,6 +22,6 @@ trigger: always_on
   - Never stage or commit `memory-bank/` inside `translation-app-customize`.
   - Activate the `memory-sync` skill (`.agents/skills/memory-sync/SKILL.md`) whenever pulling, checkpointing, or pushing `memory-bank/`.
 
-## 4. Domain Scope (AIM-2)
-- This repository supports self-study and experiments for **Harvard AIM 2 (BMIF 203 / BMI 702 — Artificial Intelligence in Medicine II)**: clinical NLP, multimodal biomedical models, generative/agentic medical AI, and rigorous evaluation.
-- Primary 13-week roadmap and reading list: `docs/milestones/aim-2-self-study-plan-artificial-intelligence-in-medicine-ii.md`.
+## 4. Domain Scope (translation-app v1.0)
+- This repository builds a **local Windows desktop app for EN↔VI / EN-EN translation and vocabulary learning**: a dashboard monitor (saved vocabulary, usage time, exercises incl. IELTS-style reading/listening, mindmap-organized topics) plus a Unikey-style background popup that translates or saves any highlighted text.
+- Primary plan: `docs/plan/v1.0-translation-app-plan.md` (architecture, stack, DB schema, milestones M1–M7).
