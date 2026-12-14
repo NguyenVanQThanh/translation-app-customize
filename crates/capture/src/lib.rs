@@ -17,7 +17,7 @@ mod imp {
     }
 
     async fn uia_try() -> anyhow::Result<String> {
-        use uiautomation::types::TextPattern;
+        use uiautomation::patterns::UITextPattern as TextPattern;
         use uiautomation::UIAutomation;
         let automation = UIAutomation::new().context("UIA init failed")?;
         let focused = automation.get_focused_element().context("no focused element")?;
@@ -44,13 +44,15 @@ mod imp {
 
     /// Register the global popup hotkey (e.g. "ctrl+shift+d") and invoke `cb` on press.
     pub fn register_popup_hotkey<F: Fn() + Send + Sync + 'static>(hotkey: &str, cb: F) -> anyhow::Result<()> {
-        use global_hotkey::{GlobalHotKeyManager, HotKeyState};
+        use global_hotkey::hotkey::HotKey;
+        use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
         use std::str::FromStr;
-        let parsed = global_hotkey::HotKey::from_str(hotkey).context("bad hotkey string")?;
+        let parsed = HotKey::from_str(hotkey).context("bad hotkey string")?;
         let mgr = GlobalHotKeyManager::new().context("hotkey manager init failed")?;
         mgr.register(parsed).context("register hotkey failed")?;
+        let receiver = GlobalHotKeyEvent::receiver();
         std::thread::spawn(move || loop {
-            if let Some(ev) = mgr.recv() {
+            if let Ok(ev) = receiver.recv() {
                 if ev.state == HotKeyState::Pressed {
                     cb();
                 }

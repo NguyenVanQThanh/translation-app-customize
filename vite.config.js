@@ -3,7 +3,11 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   root: ".",
-  build: { outDir: "dist", rollupOptions: { input: { main: "index.html", popup: "popup.html" } } },
+  build: {
+    outDir: "dist",
+    target: "es2022", // WebView2 supports modern JS incl. top-level await
+    rollupOptions: { input: { main: "index.html", popup: "popup.html" } },
+  },
   server: { port: 1420, strictPort: true },
   clearScreen: false,
 });

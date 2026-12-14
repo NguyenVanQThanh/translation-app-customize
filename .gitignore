@@ -33,3 +33,7 @@ venv/
 
 # --- Rust build artifacts ---
 target/
+
+# --- frontend / tauri build artifacts ---
+dist/
+src-tauri/gen/

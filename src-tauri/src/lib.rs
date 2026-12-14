@@ -10,10 +10,12 @@ use tokio::sync::Mutex;
 use app_core::chat::{ChatProvider, MistralProvider, OllamaProvider, StubProvider};
 use app_core::events::{EventBus, LocalEventBus};
 use app_core::models::*;
-use app_core::session::{self, Difficulty, EndedReason};
+use app_core::models::{Difficulty, EndedReason};
+use app_core::session;
 use app_core::translate::{HybridProvider, MockProvider, TranslationProvider};
 
 pub struct AppState {
+    pub app_handle: AppHandle,
     pub pool: sqlx::PgPool,
     pub events: Arc<LocalEventBus>,
     pub chat: Arc<Mutex<Box<dyn ChatProvider>>>,
@@ -119,7 +121,7 @@ async fn chat_send(state: State<'_, AppState>, conversation_id: i32, text: Strin
     while let Some(chunk) = stream.next().await {
         let delta = chunk.map_err(|e| format!("{e:#}"))?;
         full.push_str(&delta);
-        let _ = state.app_handle().emit("chat-token", serde_json::json!({"conversation_id": conversation_id, "delta": delta}));
+        let _ = state.app_handle.emit("chat-token", serde_json::json!({"conversation_id": conversation_id, "delta": delta}));
     }
     app_core::db::add_message(&state.pool, conversation_id, "assistant", &full, None).await.map_err(|e| format!("{e:#}"))?;
     Ok(full)
@@ -175,8 +177,31 @@ async fn popup_translate_selection(app: AppHandle, state: State<'_, AppState>) -
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(|app: &mut tauri::App| -> Result<(), Box<dyn std::error::Error>> {
             let app_handle = app.handle().clone();
+
+            // Tray menu: open dashboard / quit (created synchronously, before the async init).
+            #[cfg(desktop)]
+            {
+                use tauri::menu::{Menu, MenuItemBuilder};
+                let open = MenuItemBuilder::with_id("open", "Open Dashboard").build(app)?;
+                let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+                let menu = Menu::with_items(app, &[&open, &quit])?;
+                let _tray = tauri::tray::TrayIconBuilder::new()
+                    .menu(&menu)
+                    .on_menu_event(move |app, event| match event.id().as_ref() {
+                        "open" => {
+                            if let Some(w) = app.get_webview_window("dashboard") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .build(app)?;
+            }
+
             tauri::async_runtime::spawn(async move {
                 dotenvy::dotenv().ok();
                 let pool = app_core::db::connect(None).await.expect("DATABASE_URL required");
@@ -189,6 +214,7 @@ pub fn run() {
                     Err(_) => Box::new(MockProvider),
                 };
                 let state = AppState {
+                    app_handle: app_handle.clone(),
                     pool,
                     events,
                     chat: Arc::new(Mutex::new(chat)),
@@ -196,28 +222,6 @@ pub fn run() {
                     chat_mode: Arc::new(Mutex::new(mode)),
                 };
                 app_handle.manage(state);
-
-                // Tray menu: open dashboard / quit.
-                #[cfg(desktop)]
-                {
-                    use tauri::menu::{Menu, MenuItemBuilder};
-                    let open = MenuItemBuilder::with_id("open", "Open Dashboard").build(app)?;
-                    let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
-                    let menu = Menu::with_items(app, &[&open, &quit])?;
-                    let _tray = tauri::tray::TrayIconBuilder::new()
-                        .menu(&menu)
-                        .on_menu_event(move |app, event| match event.id().as_ref() {
-                            "open" => {
-                                if let Some(w) = app.get_webview_window("dashboard") {
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                            }
-                            "quit" => app.exit(0),
-                            _ => {}
-                        })
-                        .build(app)?;
-                }
 
                 // Global popup hotkey (Windows only).
                 #[cfg(windows)]
@@ -232,7 +236,7 @@ pub fn run() {
                     })
                     .ok();
                 }
-                Ok(())
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
             });
             Ok(())
         })
