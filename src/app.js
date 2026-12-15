@@ -1762,6 +1762,28 @@ document.addEventListener("keydown", (event) => {
     const first = $("#search-results a:not([hidden])");
     if (first) { location.hash = first.getAttribute("href"); menu?.close(); }
   }
+  // 2. Enter in the exercise session answer input submits the answer ("Nộp bài").
+  if (event.key === "Enter" && event.target.id === "session-answer-input") {
+    event.preventDefault();
+    const s = state.session;
+    if (s && s.phase === "question") void submitSessionAnswer(false);
+    return;
+  }
+  // 3. Enter in an IELTS text-answer input jumps to the next question (or submits if last).
+  if (event.key === "Enter" && event.target.dataset?.action === "ielts-answer" && event.target.tagName === "INPUT") {
+    event.preventDefault();
+    const s = state.ieltsSession;
+    if (s && s.phase === "test") {
+      if (s.currentQ < s.questions.length - 1) { s.currentQ++; void render(); }
+      else void submitIelts(false);
+    }
+    return;
+  }
+  // 4. Enter on the feedback screen advances to the next question.
+  if (event.key === "Enter" && state.session?.phase === "feedback" && event.target === document.body) {
+    event.preventDefault();
+    void nextSessionQuestion();
+  }
 });
 
 document.addEventListener("click", async (event) => {
