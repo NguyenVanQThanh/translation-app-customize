@@ -1,15 +1,17 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Tauri app wiring: state (db pool, providers, event bus, settings), IPC commands
 //! used by the webview frontend, single system-tray icon + menu, and popup capture flow.
 //! 1. AppState & env loader — 2. IPC commands — 3. run() with tray, windows & hotkey.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tokio::sync::{Mutex, RwLock};
 
-use app_core::chat::{ChatProvider, MistralProvider, OllamaProvider, StubProvider};
+use app_core::chat::{
+    ChatProvider, MistralProvider, OllamaProvider, StubProvider, UnavailableProvider,
+};
 use app_core::events::{EventBus, LocalEventBus};
 use app_core::exercise_config::ExerciseConfigView;
 use app_core::models::{
@@ -27,12 +29,12 @@ pub struct AppState {
     pub pool: RwLock<Option<sqlx::PgPool>>,
     pub db_error: RwLock<Option<String>>,
     pub events: Arc<LocalEventBus>,
-    pub chat: Arc<Mutex<Box<dyn ChatProvider>>>,
-    pub translate: Arc<RwLock<Box<dyn TranslationProvider>>>,
-    pub chat_mode: Arc<Mutex<String>>,
-    pub last_popup: Arc<Mutex<PopupPayload>>,
-    pub app_session_id: Arc<Mutex<Option<i32>>>,
-    pub started_at: Instant,
+    pub chat: RwLock<Arc<dyn ChatProvider>>,
+    pub translate: RwLock<Arc<dyn TranslationProvider>>,
+    pub chat_mode: RwLock<String>,
+    pub last_popup: Mutex<PopupPayload>,
+    pub pending_explain_phrase: Mutex<Option<String>>,
+    pub app_session_id: Mutex<Option<i32>>,
 }
 
 /// Load `.env` from the current working directory or ancestor directories of the executable.
@@ -56,13 +58,13 @@ fn load_env_smart() {
     }
 }
 
-/// Build a chat provider for the given mode and optional model/URL overrides.
+/// Build an Arc-wrapped ChatProvider for the given mode and optional model/URL overrides.
 fn make_provider(
     mode: &str,
     mistral_model: Option<&str>,
     ollama_url: Option<&str>,
     ollama_model: Option<&str>,
-) -> Box<dyn ChatProvider> {
+) -> Arc<dyn ChatProvider> {
     match mode {
         "mistral" => {
             if let Ok(key) = std::env::var("MISTRAL_API_KEY") {
@@ -71,10 +73,12 @@ fn make_provider(
                         .map(str::to_owned)
                         .or_else(|| std::env::var("MISTRAL_CHAT_MODEL").ok())
                         .unwrap_or_else(|| "mistral-small-latest".into());
-                    return Box::new(MistralProvider::new(key.trim().to_string(), model));
+                    return Arc::new(MistralProvider::new(key.trim().to_string(), model));
                 }
             }
-            Box::new(StubProvider { model: "stub".into() })
+            Arc::new(UnavailableProvider {
+                reason: "MISTRAL_API_KEY is not set in .env — switch AI provider to Ollama Local or add your key.".into(),
+            })
         }
         "ollama" => {
             let base = ollama_url
@@ -85,9 +89,9 @@ fn make_provider(
                 .map(str::to_owned)
                 .or_else(|| std::env::var("OLLAMA_CHAT_MODEL").ok())
                 .unwrap_or_else(|| "llama3.2".into());
-            Box::new(OllamaProvider::new(base, model))
+            Arc::new(OllamaProvider::new(base, model))
         }
-        _ => Box::new(StubProvider { model: "stub".into() }),
+        _ => Arc::new(StubProvider { model: "stub".into() }),
     }
 }
 
@@ -114,14 +118,14 @@ fn show_dashboard(app: &AppHandle) {
 
 /// Capture highlighted text from the active external app BEFORE showing/focusing the popup,
 /// then show the popup near the cursor and emit the translation payload.
-/// 1. Compute cursor-clamped popup coordinates.
+/// 1. Compute cursor-clamped popup coordinates on the active monitor.
 /// 2. Capture selected text from the currently focused external window.
 /// 3. Position, show, and focus the popup window.
-/// 4. Translate asynchronously (WordNet EN-EN + EN->VI) and emit `popup-data`.
+/// 4. Emit loading state and run concurrent EN-EN + EN->VI translation.
 fn trigger_popup_flow(app: &AppHandle) {
     let app_clone = app.clone();
     std::thread::spawn(move || {
-        // 1. Cursor position
+        // 1. Cursor position on active monitor
         let (x, y) = capture::get_cursor_popup_position(410, 310);
 
         // 2. Capture selection BEFORE popup steals focus
@@ -163,7 +167,7 @@ fn trigger_popup_flow(app: &AppHandle) {
 
 async fn build_popup_payload(state: &AppState, text: &str) -> PopupPayload {
     let trimmed = text.trim().to_string();
-    let tr = state.translate.read().await;
+    let tr = state.translate.read().await.clone();
     let (en_en_res, en_vi_res) = tokio::join!(
         tr.lookup_en_en(&trimmed),
         tr.translate(&trimmed, "en", "vi")
@@ -184,24 +188,13 @@ async fn build_popup_payload(state: &AppState, text: &str) -> PopupPayload {
 #[tauri::command]
 async fn db_status_cmd(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let connected = state.pool.read().await.is_some();
-    if !connected {
-        // Auto-retry: if the startup connect failed, try again now (DB may have come up).
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://app:app@127.0.0.1:5433/translation_app".into());
-        if let Ok(pool) = app_core::db::connect(Some(&url)).await {
-            let _ = app_core::db::run_migrations(&pool).await;
-            *state.pool.write().await = Some(pool);
-            *state.db_error.write().await = None;
-            return Ok(serde_json::json!({ "connected": true, "error": null }));
-        }
-    }
     let error = state.db_error.read().await.clone();
     Ok(serde_json::json!({ "connected": connected, "error": error }))
 }
 
 /// Reconnect to Postgres and run pending migrations if DB was offline at launch.
 /// 1. Connect using DATABASE_URL (or default localhost:5433).
-/// 2. Run sqlx migrations and initialize providers + app_session.
+/// 2. Run sqlx migrations and refresh providers + app_session.
 #[tauri::command]
 async fn reconnect_db_cmd(state: State<'_, AppState>) -> Result<bool, String> {
     let url = std::env::var("DATABASE_URL")
@@ -214,14 +207,35 @@ async fn reconnect_db_cmd(state: State<'_, AppState>) -> Result<bool, String> {
     app_core::db::run_migrations(&pool)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let sid = app_core::db::start_app_session(&pool).await.ok();
-    let libre = std::env::var("LIBRETRANSLATE_URL").unwrap_or_else(|_| "http://127.0.0.1:5000".into());
+    let settings = app_core::db::get_settings(&pool).await.unwrap_or_default();
+    let mode = settings
+        .get("chat_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mistral")
+        .to_string();
+    let libre = settings
+        .get("libretranslate_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("LIBRETRANSLATE_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:5000".into());
+
+    let mut sid_guard = state.app_session_id.lock().await;
+    if sid_guard.is_none() {
+        *sid_guard = app_core::db::start_app_session(&pool).await.ok();
+    }
+    drop(sid_guard);
+
     *state.pool.write().await = Some(pool.clone());
     *state.db_error.write().await = None;
-    *state.translate.write().await = Box::new(HybridProvider::new(pool, libre));
-    if let Some(id) = sid {
-        *state.app_session_id.lock().await = Some(id);
-    }
+    *state.chat_mode.write().await = mode.clone();
+    *state.chat.write().await = make_provider(
+        &mode,
+        settings.get("mistral_model").and_then(|v| v.as_str()),
+        settings.get("ollama_base_url").and_then(|v| v.as_str()),
+        settings.get("ollama_model").and_then(|v| v.as_str()),
+    );
+    *state.translate.write().await = Arc::new(HybridProvider::new(pool, libre, mode == "mistral"));
     Ok(true)
 }
 
@@ -235,14 +249,20 @@ async fn set_chat_mode(state: State<'_, AppState>, mode: String) -> Result<Strin
     let mistral_model = settings.get("mistral_model").and_then(|v| v.as_str());
     let ollama_url = settings.get("ollama_base_url").and_then(|v| v.as_str());
     let ollama_model = settings.get("ollama_model").and_then(|v| v.as_str());
+    let libre_url = settings
+        .get("libretranslate_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:5000")
+        .to_string();
 
     let provider = make_provider(&mode, mistral_model, ollama_url, ollama_model);
     let name = provider.name().to_string();
-    *state.chat.lock().await = provider;
-    *state.chat_mode.lock().await = mode.clone();
+    *state.chat.write().await = provider;
+    *state.chat_mode.write().await = mode.clone();
 
     if let Ok(pool) = get_pool(&state).await {
-        let _ = app_core::db::set_setting(&pool, "chat_mode", &serde_json::Value::String(mode)).await;
+        let _ = app_core::db::set_setting(&pool, "chat_mode", &serde_json::Value::String(mode.clone())).await;
+        *state.translate.write().await = Arc::new(HybridProvider::new(pool, libre_url, mode == "mistral"));
     }
     Ok(name)
 }
@@ -254,7 +274,7 @@ async fn translate_text(
     from: String,
     to: String,
 ) -> Result<TranslationResult, String> {
-    let tr = state.translate.read().await;
+    let tr = state.translate.read().await.clone();
     tr.translate(&text, &from, &to).await.map_err(|e| format!("{e:#}"))
 }
 
@@ -263,7 +283,7 @@ async fn lookup_word(
     state: State<'_, AppState>,
     word: String,
 ) -> Result<Option<TranslationResult>, String> {
-    let tr = state.translate.read().await;
+    let tr = state.translate.read().await.clone();
     tr.lookup_en_en(&word).await.map_err(|e| format!("{e:#}"))
 }
 
@@ -287,7 +307,7 @@ async fn popup_translate_selection(state: State<'_, AppState>) -> Result<Transla
     let text = capture::get_selected_text()
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let tr = state.translate.read().await;
+    let tr = state.translate.read().await.clone();
     if let Some(r) = tr.lookup_en_en(&text).await.map_err(|e| format!("{e:#}"))? {
         return Ok(r);
     }
@@ -303,13 +323,23 @@ async fn hide_popup_cmd(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn open_explain_in_chat_cmd(app: AppHandle, phrase: String) -> Result<(), String> {
+async fn open_explain_in_chat_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    phrase: String,
+) -> Result<(), String> {
+    *state.pending_explain_phrase.lock().await = Some(phrase.clone());
     if let Some(w) = app.get_webview_window("popup") {
         let _ = w.hide();
     }
     show_dashboard(&app);
     let _ = app.emit_to("dashboard", "explain-phrase", serde_json::json!({ "phrase": phrase }));
     Ok(())
+}
+
+#[tauri::command]
+async fn take_explain_phrase_cmd(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state.pending_explain_phrase.lock().await.take())
 }
 
 #[tauri::command]
@@ -417,6 +447,7 @@ async fn record_attempt_cmd(
     let id = app_core::db::record_attempt(&pool, exercise_id, score, max_score, answers, duration_sec)
         .await
         .map_err(|e| format!("{e:#}"))?;
+    let _ = app_core::scheduler::refresh_generation_status(&pool).await;
     let _ = state.events.publish("attempt.recorded", serde_json::json!({"id": id})).await;
     Ok(id)
 }
@@ -439,7 +470,7 @@ async fn chat_start_session(
 ) -> Result<(Conversation, Vec<SessionMission>), String> {
     let pool = get_pool(&state).await?;
     let d = session::parse_difficulty(difficulty.as_deref());
-    let provider = state.chat.lock().await;
+    let provider = state.chat.read().await.clone();
     session::start_session(&pool, provider.as_ref(), &mode, d, topic.as_deref())
         .await
         .map_err(|e| format!("{e:#}"))
@@ -448,7 +479,7 @@ async fn chat_start_session(
 /// Send a user chat message, check instant voice-end command first, and stream assistant tokens.
 /// 1. Check `is_voice_end_command` before hitting the LLM.
 /// 2. Persist user message and load conversation history.
-/// 3. Stream completion tokens to the dashboard via `chat-token` and persist assistant reply.
+/// 3. Stream completion tokens to the dashboard via `chat-token` without holding state locks across awaits.
 #[tauri::command]
 async fn chat_send(
     state: State<'_, AppState>,
@@ -456,10 +487,10 @@ async fn chat_send(
     text: String,
 ) -> Result<String, String> {
     let pool = get_pool(&state).await?;
+    let provider = state.chat.read().await.clone();
 
     // 1. Voice end-command check before hitting the model (plan §3.2).
     if session::is_voice_end_command(&text) {
-        let provider = state.chat.lock().await;
         session::end_session(&pool, provider.as_ref(), conversation_id, EndedReason::VoiceCommand)
             .await
             .map_err(|e| format!("{e:#}"))?;
@@ -480,10 +511,7 @@ async fn chat_send(
         .collect();
 
     // 3. Stream tokens and persist final assistant message.
-    let provider = state.chat.lock().await;
     let mut stream = provider.stream_chat(&msgs).await.map_err(|e| format!("{e:#}"))?;
-    drop(provider);
-
     use futures_util::StreamExt;
     let mut full = String::new();
     while let Some(chunk) = stream.next().await {
@@ -510,7 +538,7 @@ async fn chat_end_session(
         "manual" => EndedReason::Manual,
         _ => EndedReason::AiSuggested,
     };
-    let provider = state.chat.lock().await;
+    let provider = state.chat.read().await.clone();
     session::end_session(&pool, provider.as_ref(), conversation_id, reason)
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -558,7 +586,7 @@ async fn voice_transcribe_wav_cmd(
     state: State<'_, AppState>,
     wav_bytes: Vec<u8>,
 ) -> Result<String, String> {
-    let mode = state.chat_mode.lock().await.clone();
+    let mode = state.chat_mode.read().await.clone();
     let provider: Box<dyn SttProvider> = if mode == "mistral" {
         VoxtralStt::from_env()
             .map(|p| Box::new(p) as Box<dyn SttProvider>)
@@ -614,15 +642,18 @@ async fn get_settings_cmd(state: State<'_, AppState>) -> Result<serde_json::Valu
     } else {
         Default::default()
     };
-    map.insert("run_at_startup".into(), serde_json::Value::Bool(capture::get_run_at_startup(STARTUP_APP_NAME)));
+    let startup = tokio::task::spawn_blocking(|| capture::get_run_at_startup(STARTUP_APP_NAME))
+        .await
+        .unwrap_or(false);
+    map.insert("run_at_startup".into(), serde_json::Value::Bool(startup));
     Ok(serde_json::Value::Object(map))
 }
 
 /// Save settings into Postgres, reload active providers, re-register popup hotkey, and toggle startup.
-/// 1. Persist string settings into `settings` table.
-/// 2. Refresh active `ChatProvider` and `HybridProvider`.
-/// 3. Re-register popup hotkey on the main UI thread if updated.
-/// 4. Apply Windows Run-at-Startup registry setting if requested.
+/// 1. Validate & re-register popup hotkey BEFORE persisting it if updated.
+/// 2. Persist settings into `settings` table.
+/// 3. Refresh active `ChatProvider` and `HybridProvider` (respecting `chat_mode`).
+/// 4. Apply Windows Run-at-Startup registry setting on a blocking thread.
 #[tauri::command]
 async fn save_settings_cmd(
     app: AppHandle,
@@ -631,7 +662,24 @@ async fn save_settings_cmd(
 ) -> Result<(), String> {
     let pool = get_pool(&state).await?;
 
-    // 1. Persist settings
+    // 1. Validate & re-register popup hotkey on the main UI thread first.
+    if let Some(hk) = settings.get("popup_hotkey").and_then(|v| v.as_str()) {
+        let hk_owned = hk.trim().to_string();
+        let app2 = app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        app.run_on_main_thread(move || {
+            let app3 = app2.clone();
+            let res = capture::register_popup_hotkey(&hk_owned, move || {
+                trigger_popup_flow(&app3);
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("failed to dispatch hotkey registration: {e}"))?;
+        rx.await.map_err(|_| "hotkey registration canceled".to_string())??;
+    }
+
+    // 2. Persist settings
     for (k, v) in &settings {
         if k == "run_at_startup" {
             continue;
@@ -641,42 +689,39 @@ async fn save_settings_cmd(
             .map_err(|e| format!("{e:#}"))?;
     }
 
-    // 2. Refresh active providers
+    // 3. Refresh active providers
     let all = app_core::db::get_settings(&pool).await.unwrap_or_default();
-    let mode = all.get("chat_mode").and_then(|v| v.as_str()).unwrap_or("mistral");
+    let mode = all.get("chat_mode").and_then(|v| v.as_str()).unwrap_or("mistral").to_string();
     let mistral_model = all.get("mistral_model").and_then(|v| v.as_str());
     let ollama_url = all.get("ollama_base_url").and_then(|v| v.as_str());
     let ollama_model = all.get("ollama_model").and_then(|v| v.as_str());
-    let libre_url = all.get("libretranslate_url").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:5000");
+    let libre_url = all
+        .get("libretranslate_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:5000")
+        .to_string();
 
-    *state.chat.lock().await = make_provider(mode, mistral_model, ollama_url, ollama_model);
-    *state.chat_mode.lock().await = mode.to_string();
-    *state.translate.write().await = Box::new(HybridProvider::new(pool.clone(), libre_url.to_string()));
+    *state.chat.write().await = make_provider(&mode, mistral_model, ollama_url, ollama_model);
+    *state.chat_mode.write().await = mode.clone();
+    *state.translate.write().await = Arc::new(HybridProvider::new(pool.clone(), libre_url, mode == "mistral"));
 
-    // 3. Re-register popup hotkey on the main UI thread
-    if let Some(hk) = settings.get("popup_hotkey").and_then(|v| v.as_str()) {
-        let hk_owned = hk.to_string();
-        let app2 = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            let app3 = app2.clone();
-            let _ = capture::register_popup_hotkey(&hk_owned, move || {
-                trigger_popup_flow(&app3);
-            });
-        });
-    }
-
-    // 4. Toggle Windows Run-at-Startup
+    // 4. Toggle Windows Run-at-Startup off the async worker
     if let Some(enabled) = settings.get("run_at_startup").and_then(|v| v.as_bool()) {
         if let Ok(exe) = std::env::current_exe() {
-            capture::set_run_at_startup(STARTUP_APP_NAME, &exe.to_string_lossy(), enabled)
-                .map_err(|e| format!("{e:#}"))?;
+            let exe_str = exe.to_string_lossy().to_string();
+            tokio::task::spawn_blocking(move || {
+                capture::set_run_at_startup(STARTUP_APP_NAME, &exe_str, enabled)
+            })
+            .await
+            .map_err(|e| format!("startup task panicked: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
         }
     }
 
     Ok(())
 }
 
-// --- Exercise engine v2 commands (plan docs/plan/exercise-engine-v2.md, Phase 3) ---
+// --- Exercise engine v2 commands ---
 
 #[tauri::command]
 async fn get_vocab_progress_cmd(state: State<'_, AppState>, vocab_id: i32) -> Result<VocabProgress, String> {
@@ -687,7 +732,7 @@ async fn get_vocab_progress_cmd(state: State<'_, AppState>, vocab_id: i32) -> Re
 }
 
 #[tauri::command]
-async fn get_all_vocab_progress_cmd(state: State<'_, AppState>) -> Result<Vec<app_core::models::VocabProgress>, String> {
+async fn get_all_vocab_progress_cmd(state: State<'_, AppState>) -> Result<Vec<VocabProgress>, String> {
     let pool = get_pool(&state).await?;
     app_core::vocab_progress::get_all_vocab_progress(&pool)
         .await
@@ -725,7 +770,6 @@ async fn get_exercise_config_cmd(state: State<'_, AppState>) -> Result<ExerciseC
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Validate (min/max per key) and persist one exercise/IELTS config value into `settings`.
 #[tauri::command]
 async fn set_exercise_config_cmd(
     state: State<'_, AppState>,
@@ -748,7 +792,6 @@ async fn get_ielts_config_cmd(state: State<'_, AppState>) -> Result<serde_json::
     Ok(serde_json::json!({ "band_target": band, "min": 5.0, "max": 8.0 }))
 }
 
-/// Set the IELTS band target; clamped to 5.0-8.0 in 0.5 steps (max 8.0).
 #[tauri::command]
 async fn set_ielts_config_cmd(state: State<'_, AppState>, band_target: f64) -> Result<f64, String> {
     let pool = get_pool(&state).await?;
@@ -757,22 +800,46 @@ async fn set_ielts_config_cmd(state: State<'_, AppState>, band_target: f64) -> R
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Immediately generate one batch of exercises using the active ChatProvider and saved config.
+#[tauri::command]
+async fn gen_exercises_now_cmd(state: State<'_, AppState>) -> Result<i32, String> {
+    let pool = get_pool(&state).await?;
+    let cfg = app_core::exercise_config::get_exercise_config(&pool)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let provider = state.chat.read().await.clone();
+    app_core::exercise_gen::gen_exercises_batch(
+        &pool,
+        provider.as_ref(),
+        cfg.batch_size as i32,
+        cfg.level as i32,
+        cfg.band_target,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
 /// Generate a full IELTS test (reading: 3 passages/40 questions; listening: 4 sections/40 questions).
 #[tauri::command]
 async fn gen_ielts_test_cmd(
     state: State<'_, AppState>,
     skill: String,
     band_target: f64,
-) -> Result<i32, String> {
+) -> Result<IeltsTest, String> {
     let pool = get_pool(&state).await?;
-    app_core::exercise_gen::gen_ielts_test(&pool, &skill, band_target)
+    let provider = state.chat.read().await.clone();
+    app_core::exercise_gen::gen_ielts_test(&pool, provider.as_ref(), &skill, band_target)
         .await
         .map_err(|e| format!("{e:#}"))
 }
 
-// --- 3. run(): build state synchronously, register single tray icon, windows & hotkey ---
+// --- 3. run(): single-instance guard, synchronous AppState, tray, windows & hotkey ---
 
 pub fn run() {
+    if !capture::acquire_single_instance_guard() {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
@@ -824,9 +891,9 @@ pub fn run() {
                 .unwrap_or_else(|| "http://127.0.0.1:5000".into());
 
             let chat = make_provider(&mode, mistral_model, ollama_url, ollama_model);
-            let translate: Box<dyn TranslationProvider> = match &pool_opt {
-                Some(pool) => Box::new(HybridProvider::new(pool.clone(), libre_url)),
-                None => Box::new(MockProvider),
+            let translate: Arc<dyn TranslationProvider> = match &pool_opt {
+                Some(pool) => Arc::new(HybridProvider::new(pool.clone(), libre_url, mode == "mistral")),
+                None => Arc::new(MockProvider),
             };
 
             let state = AppState {
@@ -834,16 +901,16 @@ pub fn run() {
                 pool: RwLock::new(pool_opt),
                 db_error: RwLock::new(db_err_opt),
                 events: events.clone(),
-                chat: Arc::new(Mutex::new(chat)),
-                translate: Arc::new(RwLock::new(translate)),
-                chat_mode: Arc::new(Mutex::new(mode)),
-                last_popup: Arc::new(Mutex::new(PopupPayload::default())),
-                app_session_id: Arc::new(Mutex::new(session_id)),
-                started_at: Instant::now(),
+                chat: RwLock::new(chat),
+                translate: RwLock::new(translate),
+                chat_mode: RwLock::new(mode),
+                last_popup: Mutex::new(PopupPayload::default()),
+                pending_explain_phrase: Mutex::new(None),
+                app_session_id: Mutex::new(session_id),
             };
             app_handle.manage(state);
 
-            // 2. Single System Tray Icon with right-click menu ("Open Dashboard", "Quick Translate", "Quit").
+            // 2. Single System Tray Icon with right-click menu.
             #[cfg(desktop)]
             {
                 use tauri::menu::{Menu, MenuItemBuilder, PredefinedMenuItem};
@@ -880,10 +947,9 @@ pub fn run() {
                                 if let (Some(pool), Some(sid)) =
                                     (st.pool.read().await.clone(), *st.app_session_id.lock().await)
                                 {
-                                    let secs = st.started_at.elapsed().as_secs() as i32;
                                     let _ = tokio::time::timeout(
                                         Duration::from_millis(300),
-                                        app_core::db::update_app_session(&pool, sid, secs),
+                                        app_core::db::finish_app_session(&pool, sid),
                                     )
                                     .await;
                                 }
@@ -909,56 +975,80 @@ pub fn run() {
                     .or_else(|| std::env::var("POPUP_HOTKEY").ok())
                     .unwrap_or_else(|| "ctrl+shift+d".into());
                 let app2 = app_handle.clone();
-                let _ = capture::register_popup_hotkey(&hk, move || {
+                if let Err(e) = capture::register_popup_hotkey(&hk, move || {
                     trigger_popup_flow(&app2);
-                });
+                }) {
+                    eprintln!("failed to register popup hotkey '{hk}': {e:#}");
+                }
             }
 
-            // 4. Bridge internal EventBus -> Tauri webview events.
+            // 4. Bridge internal EventBus -> Tauri webview events (skip lagged bursts without dying).
             let mut rx = events.subscribe();
             let app_ev = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = app_ev.emit("app-event", serde_json::json!({ "kind": ev.kind, "payload": ev.payload }));
-                }
-            });
-
-            // 5. Usage time ticker (updates app_sessions.active_sec every 30s).
-            let app_tick = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(30));
                 loop {
-                    interval.tick().await;
-                    let st = app_tick.state::<AppState>();
-                    if let (Some(pool), Some(sid)) =
-                        (st.pool.read().await.clone(), *st.app_session_id.lock().await)
-                    {
-                        let secs = st.started_at.elapsed().as_secs() as i32;
-                        let _ = app_core::db::update_app_session(&pool, sid, secs).await;
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_ev.emit(
+                                "app-event",
+                                serde_json::json!({ "kind": ev.kind, "payload": ev.payload }),
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
 
-            // 6. Exercise engine scheduler: every 60s, generate a batch when due and the
-            //    previous batch is mostly completed (plan exercise-engine-v2).
+            // 5. Usage time ticker: increments active_sec by 30s only when a window is visible.
+            let app_tick = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let visible = app_tick
+                        .get_webview_window("dashboard")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false)
+                        || app_tick
+                            .get_webview_window("popup")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                    if !visible {
+                        continue;
+                    }
+                    let st = app_tick.state::<AppState>();
+                    if let (Some(pool), Some(sid)) =
+                        (st.pool.read().await.clone(), *st.app_session_id.lock().await)
+                    {
+                        let _ = app_core::db::increment_app_session_active(&pool, sid, 30).await;
+                    }
+                }
+            });
+
+            // 6. Exercise engine scheduler (skip t=0 startup tick).
             let app_sched = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.tick().await;
                 loop {
                     interval.tick().await;
                     let st = app_sched.state::<AppState>();
                     if let Some(pool) = st.pool.read().await.clone() {
-                        if let Err(e) = app_core::scheduler::tick_once(&pool).await {
+                        let provider = st.chat.read().await.clone();
+                        if let Err(e) = app_core::scheduler::tick_once(&pool, provider.as_ref()).await {
                             eprintln!("exercise scheduler tick failed: {e:#}");
                         }
                     }
                 }
             });
 
-            // 7. Hourly notification: Windows toast when 2+ generations are still pending/incomplete.
+            // 7. Hourly notification when 2+ generated batches remain incomplete (skip t=0 startup tick).
             let app_notif = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                interval.tick().await;
                 loop {
                     interval.tick().await;
                     let st = app_notif.state::<AppState>();
@@ -992,6 +1082,7 @@ pub fn run() {
             popup_translate_selection,
             hide_popup_cmd,
             open_explain_in_chat_cmd,
+            take_explain_phrase_cmd,
             add_vocab_cmd,
             delete_vocab_cmd,
             search_vocab_cmd,
@@ -1023,6 +1114,7 @@ pub fn run() {
             set_exercise_config_cmd,
             get_ielts_config_cmd,
             set_ielts_config_cmd,
+            gen_exercises_now_cmd,
             gen_ielts_test_cmd,
         ])
         .run(tauri::generate_context!())

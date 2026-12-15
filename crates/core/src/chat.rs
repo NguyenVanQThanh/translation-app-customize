@@ -9,6 +9,15 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
+use std::time::Duration;
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -152,6 +161,11 @@ fn parse_sse_line(line: &[u8]) -> anyhow::Result<Option<String>> {
     if payload.is_empty() || payload == b"[DONE]" {
         return Ok(None);
     }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+        if let Some(err) = val.get("error") {
+            anyhow::bail!("chat stream error: {err}");
+        }
+    }
     if let Ok(chunk) = serde_json::from_slice::<StreamChunk>(payload) {
         if let Some(content) = chunk.choices.first().and_then(|c| c.delta.content.clone()) {
             if !content.is_empty() {
@@ -223,10 +237,10 @@ impl MistralProvider {
             .filter(|k| !k.is_empty())
             .context("MISTRAL_API_KEY missing (set it in .env)")?;
         let model = std::env::var("MISTRAL_CHAT_MODEL").unwrap_or_else(|_| "mistral-small-latest".into());
-        Ok(Self { http: reqwest::Client::new(), api_key, model })
+        Ok(Self { http: build_http_client(), api_key, model })
     }
     pub fn new(api_key: String, model: String) -> Self {
-        Self { http: reqwest::Client::new(), api_key, model }
+        Self { http: build_http_client(), api_key, model }
     }
 }
 
@@ -271,10 +285,10 @@ impl OllamaProvider {
     pub fn from_env() -> Self {
         let base_url = std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
         let model = std::env::var("OLLAMA_CHAT_MODEL").unwrap_or_else(|_| "llama3.2".into());
-        Self { http: reqwest::Client::new(), base_url, model }
+        Self { http: build_http_client(), base_url, model }
     }
     pub fn new(base_url: String, model: String) -> Self {
-        Self { http: reqwest::Client::new(), base_url, model }
+        Self { http: build_http_client(), base_url, model }
     }
 }
 
@@ -305,6 +319,28 @@ impl ChatProvider for OllamaProvider {
             messages,
         )
         .await
+    }
+}
+
+/// Returned when the user selects a cloud provider without configuring an API key,
+/// surfacing a clear error instead of fabricating stub replies.
+pub struct UnavailableProvider {
+    pub reason: String,
+}
+
+#[async_trait]
+impl ChatProvider for UnavailableProvider {
+    fn name(&self) -> &'static str {
+        "unavailable"
+    }
+    fn model(&self) -> &str {
+        "none"
+    }
+    async fn stream_chat(&self, _messages: &[ChatMessage]) -> anyhow::Result<ChatStream> {
+        anyhow::bail!("{}", self.reason)
+    }
+    async fn complete(&self, _messages: &[ChatMessage]) -> anyhow::Result<String> {
+        anyhow::bail!("{}", self.reason)
     }
 }
 

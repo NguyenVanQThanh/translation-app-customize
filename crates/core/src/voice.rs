@@ -1,10 +1,40 @@
 // createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
-//! Voice traits (STT/TTS). Native Windows implementations live in `crates/capture`
-//! (cfg(windows)); Mistral Voxtral endpoints can be plugged in API mode.
-//! Here we define the traits + an offline stub so core compiles and tests anywhere.
+//! Voice traits (STT/TTS). Native Windows implementations live here (cfg(windows))
+//! using System.Speech; Mistral Voxtral endpoints can be plugged in API mode.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+struct TempFileGuard(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(windows)]
+fn next_temp_wav(prefix: &str) -> std::path::PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}_{}_{}.wav", std::process::id(), seq))
+}
+
+#[cfg(windows)]
+fn apply_minimal_env(cmd: &mut std::process::Command) {
+    cmd.env_clear();
+    for var in ["SystemRoot", "TEMP", "TMP", "PATH"] {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+}
 
 #[async_trait]
 pub trait SttProvider: Send + Sync {
@@ -63,14 +93,23 @@ pub struct VoxtralStt {
 
 impl VoxtralStt {
     pub fn new(api_key: String, model: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             api_key,
             model: model.unwrap_or_else(|| "voxtral-mini-transcribe-realtime".into()),
         }
     }
     pub fn from_env() -> anyhow::Result<Self> {
-        let key = std::env::var("MISTRAL_API_KEY").context("MISTRAL_API_KEY missing")?;
+        let key = std::env::var("MISTRAL_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .context("MISTRAL_API_KEY missing")?;
         Ok(Self::new(key, None))
     }
 }
@@ -110,7 +149,7 @@ impl SttProvider for VoxtralStt {
 }
 
 /// Offline Windows TTS via built-in .NET `System.Speech.Synthesis.SpeechSynthesizer`
-/// (generates WAV bytes to a temp file without requiring MSIX package identity).
+/// (generates WAV bytes to a temp file without leaking parent secrets).
 #[cfg(windows)]
 pub struct WindowsPowerShellTts;
 
@@ -127,8 +166,8 @@ impl TtsProvider for WindowsPowerShellTts {
         let text = text.trim().to_string();
         anyhow::ensure!(!text.is_empty(), "empty text");
         tokio::task::spawn_blocking(move || {
-            let tmp = std::env::temp_dir().join(format!("trans_tts_{}.wav", std::process::id()));
-            let out_path = tmp.to_string_lossy().replace('\'', "''");
+            let guard = TempFileGuard(next_temp_wav("trans_tts"));
+            let out_path = guard.0.to_string_lossy().replace('\'', "''");
             let safe_text = text.replace('\'', "''");
             let script = format!(
                 "Add-Type -AssemblyName System.Speech; \
@@ -137,15 +176,15 @@ impl TtsProvider for WindowsPowerShellTts {
                  $s.Speak('{safe_text}'); \
                  $s.Dispose()"
             );
-            let status = std::process::Command::new("powershell")
+            let mut cmd = std::process::Command::new("powershell");
+            apply_minimal_env(&mut cmd);
+            let status = cmd
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .context("failed to run powershell TTS")?;
             anyhow::ensure!(status.success(), "Windows TTS synthesis failed");
-            let bytes = std::fs::read(&tmp).context("failed to read synthesized wav")?;
-            let _ = std::fs::remove_file(&tmp);
-            Ok(bytes)
+            std::fs::read(&guard.0).context("failed to read synthesized wav")
         })
         .await?
     }
@@ -172,9 +211,9 @@ impl SttProvider for WindowsPowerShellStt {
         anyhow::ensure!(!wav.is_empty(), "empty audio buffer");
         let wav_vec = wav.to_vec();
         tokio::task::spawn_blocking(move || {
-            let tmp = std::env::temp_dir().join(format!("trans_stt_{}.wav", std::process::id()));
-            std::fs::write(&tmp, &wav_vec).context("failed to write temp wav")?;
-            let in_path = tmp.to_string_lossy().replace('\'', "''");
+            let guard = TempFileGuard(next_temp_wav("trans_stt"));
+            std::fs::write(&guard.0, &wav_vec).context("failed to write temp wav")?;
+            let in_path = guard.0.to_string_lossy().replace('\'', "''");
             let script = format!(
                 "Add-Type -AssemblyName System.Speech; \
                  $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; \
@@ -188,12 +227,13 @@ impl SttProvider for WindowsPowerShellStt {
                  $r.Dispose(); \
                  if ($res) {{ Write-Output $res.Text }}"
             );
-            let output = std::process::Command::new("powershell")
+            let mut cmd = std::process::Command::new("powershell");
+            apply_minimal_env(&mut cmd);
+            let output = cmd
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
                 .context("failed to run powershell STT")?;
-            let _ = std::fs::remove_file(&tmp);
             anyhow::ensure!(output.status.success(), "Windows STT recognition failed");
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         })

@@ -33,13 +33,16 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
 
 // --- 3. vocab & mindmap CRUD ---
 
-/// Upsert a vocabulary word and attach it to any selected mindmap topics.
+/// Upsert a vocabulary word and attach it to any selected mindmap topics in one transaction.
 /// 1. Normalize headword and upsert into `vocab` on case-insensitive headword.
 /// 2. Attach each topic id into `vocab_topics` idempotently.
+/// 3. Commit transaction.
 pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
-    // 1. Normalize headword and upsert into `vocab`.
+    // 1. Normalize headword and begin transaction.
     let hw = v.headword.trim();
     anyhow::ensure!(!hw.is_empty(), "headword cannot be empty");
+    let mut tx = pool.begin().await?;
+
     let row: (i32,) = sqlx::query_as(
         r#"INSERT INTO vocab (headword, lemma, pos, pronunciation, definition_en, translation_vi,
                               example_en, example_vi, source)
@@ -64,7 +67,7 @@ pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
     .bind(&v.example_en)
     .bind(&v.example_vi)
     .bind(&v.source)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
     // 2. Attach to topics idempotently.
@@ -72,9 +75,12 @@ pub async fn add_vocab(pool: &PgPool, v: &NewVocab) -> anyhow::Result<i32> {
         sqlx::query("INSERT INTO vocab_topics (vocab_id, topic_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
             .bind(row.0)
             .bind(tid)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
+
+    // 3. Commit.
+    tx.commit().await?;
     Ok(row.0)
 }
 
@@ -209,7 +215,38 @@ pub async fn dashboard_stats(pool: &PgPool) -> anyhow::Result<DashboardStats> {
         sqlx::query_as("SELECT coalesce(sum(active_sec),0) FROM app_sessions").fetch_one(pool).await?;
     let (conversations_ended,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM conversations WHERE status = 'ended'").fetch_one(pool).await?;
-    Ok(DashboardStats { vocab_count, exercises_done, exercises_pending, total_usage_sec, conversations_ended })
+
+    let daily_rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"SELECT CASE EXTRACT(ISODOW FROM d.day)::int
+                    WHEN 1 THEN 'T2'
+                    WHEN 2 THEN 'T3'
+                    WHEN 3 THEN 'T4'
+                    WHEN 4 THEN 'T5'
+                    WHEN 5 THEN 'T6'
+                    WHEN 6 THEN 'T7'
+                    ELSE 'CN'
+                  END AS lbl,
+                  coalesce(sum(s.active_sec), 0)::bigint / 60 AS mins
+           FROM generate_series(current_date - interval '6 days', current_date, interval '1 day') AS d(day)
+           LEFT JOIN app_sessions s ON s.started_at::date = d.day::date
+           GROUP BY d.day
+           ORDER BY d.day"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let daily_labels_7d = daily_rows.iter().map(|(l, _)| l.clone()).collect();
+    let daily_minutes_7d = daily_rows.iter().map(|(_, m)| *m).collect();
+
+    Ok(DashboardStats {
+        vocab_count,
+        exercises_done,
+        exercises_pending,
+        total_usage_sec,
+        conversations_ended,
+        daily_minutes_7d,
+        daily_labels_7d,
+    })
 }
 
 pub async fn start_app_session(pool: &PgPool) -> anyhow::Result<i32> {
@@ -219,6 +256,23 @@ pub async fn start_app_session(pool: &PgPool) -> anyhow::Result<i32> {
     .fetch_one(pool)
     .await?;
     Ok(id)
+}
+
+pub async fn increment_app_session_active(pool: &PgPool, session_id: i32, delta_sec: i32) -> anyhow::Result<()> {
+    sqlx::query("UPDATE app_sessions SET active_sec = active_sec + $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(delta_sec)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn finish_app_session(pool: &PgPool, session_id: i32) -> anyhow::Result<()> {
+    sqlx::query("UPDATE app_sessions SET ended_at = now() WHERE id = $1")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn update_app_session(pool: &PgPool, session_id: i32, active_sec: i32) -> anyhow::Result<()> {
@@ -320,13 +374,15 @@ pub async fn set_mission_status(pool: &PgPool, mission_id: i32, status: &str) ->
     Ok(())
 }
 
-pub async fn end_conversation(pool: &PgPool, conversation_id: i32, reason: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE conversations SET status='ended', ended_reason=$2, ended_at=now() WHERE id=$1")
-        .bind(conversation_id)
-        .bind(reason)
-        .execute(pool)
-        .await?;
-    Ok(())
+pub async fn end_conversation(pool: &PgPool, conversation_id: i32, reason: &str) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE conversations SET status='ended', ended_reason=$2, ended_at=now() WHERE id=$1 AND status='active'",
+    )
+    .bind(conversation_id)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 fn json_field_as_text(val: Option<&serde_json::Value>) -> Option<String> {
@@ -365,6 +421,15 @@ pub async fn save_review(
     let (id,): (i32,) = sqlx::query_as(
         r#"INSERT INTO session_reviews (conversation_id, difficulty, missions_result, summary, strengths, weaknesses, new_vocabulary, suggested_next, provider, model)
            SELECT $1, c.difficulty, $2, $3, $4, $5, $6, $7, $8, $9 FROM conversations c WHERE c.id = $1
+           ON CONFLICT (conversation_id) DO UPDATE SET
+               missions_result = EXCLUDED.missions_result,
+               summary = EXCLUDED.summary,
+               strengths = EXCLUDED.strengths,
+               weaknesses = EXCLUDED.weaknesses,
+               new_vocabulary = EXCLUDED.new_vocabulary,
+               suggested_next = EXCLUDED.suggested_next,
+               provider = EXCLUDED.provider,
+               model = EXCLUDED.model
            RETURNING id"#,
     )
     .bind(conversation_id)
@@ -392,14 +457,14 @@ pub async fn list_reviews(pool: &PgPool) -> anyhow::Result<Vec<SessionReview>> {
 // --- exercises ---
 
 pub async fn list_exercises(pool: &PgPool, topic_id: Option<i32>) -> anyhow::Result<Vec<Exercise>> {
-    // `type` is a Postgres ENUM — cast to text so it decodes into String.
+    // `type` is a Postgres ENUM and `band_target` is NUMERIC(2,1) — cast both explicitly.
     let rows = match topic_id {
         Some(tid) => sqlx::query_as::<_, Exercise>(
-            "SELECT id, topic_id, type::text AS type, title, payload, created_at FROM exercises WHERE topic_id = $1 ORDER BY id",
+            "SELECT id, topic_id, type::text AS type, title, payload, level, generation_id, band_target::float8 AS band_target, created_at FROM exercises WHERE topic_id = $1 ORDER BY id DESC",
         )
         .bind(tid).fetch_all(pool).await?,
         None => sqlx::query_as::<_, Exercise>(
-            "SELECT id, topic_id, type::text AS type, title, payload, created_at FROM exercises ORDER BY id",
+            "SELECT id, topic_id, type::text AS type, title, payload, level, generation_id, band_target::float8 AS band_target, created_at FROM exercises ORDER BY id DESC",
         )
         .fetch_all(pool).await?,
     };
@@ -430,11 +495,24 @@ pub async fn record_attempt(
 
 pub async fn list_ielts_tests(pool: &PgPool, skill: Option<&str>) -> anyhow::Result<Vec<IeltsTest>> {
     let rows = match skill {
-        Some(s) => sqlx::query_as::<_, IeltsTest>("SELECT * FROM ielts_tests WHERE skill = $1 ORDER BY id")
+        Some(s) => sqlx::query_as::<_, IeltsTest>(
+            "SELECT id, skill, title, audio_url, passage_text, parts, duration_min, band_target::float8 AS band_target FROM ielts_tests WHERE skill = $1 ORDER BY id DESC",
+        )
             .bind(s).fetch_all(pool).await?,
-        None => sqlx::query_as::<_, IeltsTest>("SELECT * FROM ielts_tests ORDER BY id").fetch_all(pool).await?,
+        None => sqlx::query_as::<_, IeltsTest>(
+            "SELECT id, skill, title, audio_url, passage_text, parts, duration_min, band_target::float8 AS band_target FROM ielts_tests ORDER BY id DESC",
+        ).fetch_all(pool).await?,
     };
     Ok(rows)
+}
+
+pub async fn get_ielts_test(pool: &PgPool, id: i32) -> anyhow::Result<IeltsTest> {
+    Ok(sqlx::query_as::<_, IeltsTest>(
+        "SELECT id, skill, title, audio_url, passage_text, parts, duration_min, band_target::float8 AS band_target FROM ielts_tests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 // --- 6. settings ---

@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Data models shared across crates. Field names mirror the DB schema (migrations/0001_init.sql).
 
 use chrono::{DateTime, Utc};
@@ -103,6 +103,9 @@ pub struct Exercise {
     pub r#type: String,
     pub title: String,
     pub payload: serde_json::Value,
+    pub level: i32,
+    pub generation_id: Option<i32>,
+    pub band_target: Option<f64>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -271,4 +274,6 @@ pub struct DashboardStats {
     pub exercises_pending: i64,
     pub total_usage_sec: i64,
     pub conversations_ended: i64,
+    pub daily_minutes_7d: Vec<i64>,
+    pub daily_labels_7d: Vec<String>,
 }

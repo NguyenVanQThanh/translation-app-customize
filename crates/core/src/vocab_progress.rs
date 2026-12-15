@@ -1,4 +1,4 @@
-// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! SM-2-like spaced repetition for vocabulary (plan exercise-engine-v2 §Spaced Repetition).
 //! Levels 1-5; correct answer at level N gives N points; wrong answer costs 1 point and
 //! demotes one level when points drop below 0 (never below level 1).
@@ -25,7 +25,7 @@ pub async fn get_vocab_progress(pool: &PgPool, vocab_id: i32) -> anyhow::Result<
 /// Load (vocab_id, level, points) for every tracked word.
 pub async fn get_all_vocab_progress(pool: &PgPool) -> anyhow::Result<Vec<VocabProgress>> {
     let rows = sqlx::query_as::<_, VocabProgress>(
-        "SELECT vocab_id, level, points, correct_count, wrong_count, last_reviewed, created_at, updated_at \
+        "SELECT vocab_id, level, points, correct_count, wrong_count \
          FROM vocab_progress ORDER BY level DESC, points DESC, vocab_id",
     )
     .fetch_all(pool)
@@ -63,13 +63,14 @@ pub async fn record_answer(pool: &PgPool, vocab_id: i32, correct: bool) -> anyho
 
     // 4. Upsert.
     sqlx::query(
-        r#"INSERT INTO vocab_progress (vocab_id, level, points, correct_count, wrong_count, updated_at)
-           VALUES ($1, $2, $3, $4, $5, now())
+        r#"INSERT INTO vocab_progress (vocab_id, level, points, correct_count, wrong_count, last_reviewed, updated_at)
+           VALUES ($1, $2, $3, $4, $5, now(), now())
            ON CONFLICT (vocab_id) DO UPDATE SET
                level = EXCLUDED.level,
                points = EXCLUDED.points,
                correct_count = EXCLUDED.correct_count,
                wrong_count = EXCLUDED.wrong_count,
+               last_reviewed = now(),
                updated_at = now()"#,
     )
     .bind(p.vocab_id)

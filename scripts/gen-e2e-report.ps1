@@ -1,4 +1,4 @@
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 # Generates the per-phase e2e report (plan §8.3): runs autobot for the phase, collects
 # pass/fail + timings, and gathers screenshots from docs/reports/e2e/<phase>/images
 # into docs/reports/e2e/<phase>/report.md.
@@ -12,8 +12,15 @@ New-Item -ItemType Directory -Force -Path $imgDir | Out-Null
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $json = cargo run -q -p autobot --manifest-path "$root\Cargo.toml" -- --phase $Phase --json | Out-String
+$exitCode = $LASTEXITCODE
 $sw.Stop()
+if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
+    throw "autobot phase $Phase failed (exit $exitCode)"
+}
 $cases = ($json | ConvertFrom-Json).cases
+if (-not $cases -or $cases.Count -eq 0) {
+    throw "autobot phase $Phase returned zero cases"
+}
 
 $lines = @("# E2E report — phase $Phase", "", "- generated: $(Get-Date -Format u)", "- duration: $($sw.Elapsed.TotalSeconds)s", "", "| Case | Result | Detail |", "|---|---|---|")
 foreach ($c in $cases) {
@@ -24,10 +31,10 @@ $lines += ""
 $imgs = Get-ChildItem $imgDir -Filter *.png -ErrorAction SilentlyContinue
 if ($imgs) {
     $lines += "## Screenshots"
-    foreach ($i in $imgs) { $lines += "![${Phase} $($i.Name)]($($i.Name))" }
+    foreach ($i in $imgs) { $lines += "![${Phase} $($i.Name)](images/$($i.Name))" }
 } else {
     $lines += "## Screenshots"
-    $lines += "(no images captured in this environment — on a Windows desktop the autobot captures webview + full-desktop screenshots into images/)"
+    $lines += "(no images captured in this environment)"
 }
 $lines | Set-Content (Join-Path $dir "report.md")
 $ok = ($cases | Where-Object { -not $_.ok }).Count -eq 0

@@ -1,56 +1,76 @@
 // createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
-// Dashboard SPA: stats, vocabulary CRUD/filter, mindmap (tree + cross-links),
-// exercise suite, IELTS reading/listening player, dual-mode AI chat + voice missions,
-// session reports (transcript + Markdown/PDF export), and settings.
+// Lazy Learn Dashboard SPA — full Lazy Learn UI & features backed 100% by PostgreSQL & Tauri IPC.
+// Routes: overview, vocabulary, mindmap, practice, exercise, ielts, reading, listening,
+//         chat, reports, report, settings, translate.
+// The exercise route runs a multi-question session flow (guide → question → feedback → results)
+// over the built-in static exercises; DB-generated exercises keep the legacy single/multi form.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  routes, themes, topics, dictionary, exercises, passage, listeningScript, tests,
-  chatPrompts, missionPool, sampleReport, stars,
+  routes, themes, exercises, exerciseTypeMeta,
   $, $$, h, icon, button, iconButton, tile, badge, header, back, empty,
-  wordIndex, readStorage, writeStorage, toast, sky,
+  readStorage, writeStorage, toast, sky,
 } from "./data.js";
 
-// Lazy Learn hash router + view renderers are ported at the bottom of this file
-// (W3 section), importing routes/themes/data from ./data.js.
-
-const el = (id) => document.getElementById(`tab-${id}`);
-const esc = (s) =>
-  String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-
-let currentTab = "dashboard";
-let currentConv = null;
-let activeStreamEl = null;
-let vocabFilterTopicId = null;
-
-function switchTab(tab) {
-  currentTab = tab;
-  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("active", s.id === `tab-${tab}`));
-  loaders[tab]?.();
-}
-
-document.querySelectorAll("#tabs button").forEach((btn) => {
-  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-});
+const state = {
+  route: "overview",
+  theme: readStorage("theme", "galaxy"),
+  starredIds: readStorage("starred_ids", []),
+  onlyStarred: false,
+  showAddVocab: false,
+  showTopicForms: false,
+  query: "",
+  vocabTopicId: null,
+  dbVocab: [],
+  dbTopics: [],
+  dbLinks: [],
+  topicCounts: new Map(),
+  selectedTopicId: null,
+  vocabProgressMap: new Map(),
+  exerciseLevelFilter: 0,
+  activeExercise: null,
+  session: null,
+  attempts: readStorage("exercise_attempts", {}),
+  // W3: IELTS session flow (guide → test → results). Separate from W2's state.session.
+  ieltsSession: null,
+  readPane: "passage",
+  currentConv: null,
+  chatMode: "mistral",
+  chatDifficulty: "easy",
+  chatMissions: [],
+  chatLogs: [],
+  chatAllDone: false,
+  chatSpeakReplies: false,
+  chatBusy: false,
+  activeStreamEl: null,
+  isRecording: false,
+  mediaStream: null,
+  audioCtx: null,
+  pcmChunks: [],
+  dbReviews: [],
+  activeReport: null,
+  settingsCache: {},
+  translation: { input: "", language: "vi", result: "", enEn: "", enVi: "" },
+};
 
 // --- DB status banner ---
 async function checkDbStatus() {
-  const banner = document.getElementById("db-banner");
+  const banner = $("#db-banner");
+  if (!banner) return true;
   try {
     const st = await invoke("db_status_cmd");
     if (!st.connected) {
       banner.hidden = false;
-      banner.innerHTML = `<span>Database offline: ${esc(st.error || "Start Docker Postgres (docker compose up -d db)")}</span>
-        <button class="primary small" id="db-retry">Reconnect DB</button>`;
+      banner.innerHTML = `<span>CSDL đang offline: ${h(st.error || "Hãy bật Docker Postgres (docker compose up -d db)")}</span>
+        <button class="btn primary small" id="db-retry" type="button">Kết nối lại CSDL</button>`;
       banner.querySelector("#db-retry").addEventListener("click", async () => {
         try {
           await invoke("reconnect_db_cmd");
           banner.hidden = true;
-          loaders[currentTab]?.();
+          void render();
         } catch (e) {
-          banner.querySelector("span").textContent = "Reconnect failed: " + e;
+          banner.querySelector("span").textContent = "Kết nối lại thất bại: " + e;
         }
       });
       return false;
@@ -59,610 +79,1343 @@ async function checkDbStatus() {
     return true;
   } catch (e) {
     banner.hidden = false;
-    banner.textContent = "Backend error: " + e;
+    banner.textContent = "Lỗi kết nối backend: " + e;
     return false;
   }
 }
 
-// --- 1. Dashboard ---
-async function loadDashboard() {
-  if (!(await checkDbStatus())) {
-    el("dashboard").innerHTML = `<div class="card"><p class="muted">Connect to PostgreSQL to load dashboard stats.</p></div>`;
-    return;
+// --- Speech & Shared Helpers ---
+let activeAudio = null;
+
+/** Speak English text via Rust WindowsPowerShellTts WAV first, falling back to Web SpeechSynthesis.
+ * 1. Cancel any active audio playback and invoke `voice_tts_wav_cmd`.
+ * 2. Play the WAV Blob with URL cleanup on finish/error.
+ * 3. Fall back to `window.speechSynthesis` only if Rust TTS fails.
+ */
+async function speak(text, onError = () => toast("Không phát được giọng đọc.")) {
+  const clean = String(text ?? "").trim();
+  if (!clean) return false;
+  try {
+    // 1. Stop previous audio and synthesize WAV via Rust backend.
+    if (activeAudio) {
+      activeAudio.pause();
+      activeAudio = null;
+    }
+    const bytes = await invoke("voice_tts_wav_cmd", { text: clean });
+    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "audio/wav" }));
+    const audio = new Audio(url);
+    activeAudio = audio;
+    // 2. Revoke Blob URL after playback ends or errors.
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      if (activeAudio === audio) activeAudio = null;
+    };
+    audio.onended = cleanup;
+    audio.onerror = () => {
+      cleanup();
+      onError();
+    };
+    await audio.play();
+    return true;
+  } catch {
+    // 3. Browser fallback when Rust TTS is unavailable.
+    if ("speechSynthesis" in window) {
+      try {
+        const u = new SpeechSynthesisUtterance(clean);
+        u.lang = "en-US";
+        u.rate = 0.92;
+        u.onerror = onError;
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(u);
+        return true;
+      } catch {
+        onError();
+        return false;
+      }
+    }
+    onError();
+    return false;
   }
-  const s = await invoke("dashboard_stats_cmd");
-  el("dashboard").innerHTML = `
-    <div class="stats-grid">
-      <div class="card stat-card"><h3>Saved vocabulary</h3><p>${s.vocab_count}</p></div>
-      <div class="card stat-card"><h3>Exercises done / pending</h3><p>${s.exercises_done} / ${s.exercises_pending}</p></div>
-      <div class="card stat-card"><h3>Time in app</h3><p>${Math.round(s.total_usage_sec / 60)} min</p></div>
-      <div class="card stat-card"><h3>AI sessions ended</h3><p>${s.conversations_ended}</p></div>
-    </div>
-    <div class="card row">
-      <button class="primary" id="dash-vocab">Manage Vocabulary</button>
-      <button id="dash-ex">Practice Exercises</button>
-      <button id="dash-chat">Start AI Session</button>
-      <span class="muted">Tip: Press <b>Ctrl+Shift+D</b> anywhere to open Quick Translate, or right-click the tray icon to Quit.</span>
-    </div>`;
-  el("dashboard").querySelector("#dash-vocab").addEventListener("click", () => switchTab("vocab"));
-  el("dashboard").querySelector("#dash-ex").addEventListener("click", () => switchTab("exercises"));
-  el("dashboard").querySelector("#dash-chat").addEventListener("click", () => switchTab("chat"));
+}
+
+function pendingRemaining(g) {
+  const total = Number(g?.total_count ?? g?.total ?? 0);
+  const done = Number(g?.completed_count ?? g?.done ?? 0);
+  return Math.max(0, total - done);
+}
+
+function levelBadge(vocabId, progressMap) {
+  const p = progressMap?.get(vocabId) || {};
+  const level = p.level ?? 1;
+  const points = p.points ?? 0;
+  return `<span class="badge l${level}" data-level-vocab="${vocabId}" title="Cấp ${level} · ${points} điểm">L${level} · ${points}đ</span>`;
+}
+
+function dbWordList(rows, progressMap, { withStar = false, withDelete = false } = {}) {
+  if (!rows.length) return empty("Chưa có từ vựng nào phù hợp.");
+  return `<ul class="list">${rows
+    .map((v) => {
+      const starred = state.starredIds.includes(v.id);
+      const metaParts = [v.pos, v.pronunciation, v.translation_vi].filter(Boolean);
+      return `<li class="list-item word">
+        <div>
+          <span class="list-label">${h(v.headword)} ${levelBadge(v.id, progressMap)}</span>
+          ${metaParts.length ? `<span class="list-meta">${h(metaParts.join(" · "))}</span>` : ""}
+          ${v.definition_en ? `<span class="list-meta">${h(v.definition_en)}</span>` : ""}
+        </div>
+        <div class="row">
+          ${iconButton("volume_up", "Phát âm " + v.headword, "speak-db", `data-text="${h(v.headword)}"`)}
+          ${withStar ? iconButton("star", starred ? "Bỏ đánh dấu" : "Đánh dấu từ", "star-vocab", `data-id="${v.id}" aria-pressed="${starred}"`) : ""}
+          ${withDelete ? iconButton("delete", "Xóa " + v.headword, "delete-vocab", `data-id="${v.id}" data-word="${h(v.headword)}"`) : ""}
+        </div>
+      </li>`;
+    })
+    .join("")}</ul>`;
+}
+
+async function recordAnswerForWord(wordText, correct) {
+  if (!wordText) return;
+  try {
+    const rows = await invoke("search_vocab_cmd", { q: wordText, topicId: null });
+    const row = rows.find((v) => v.headword.toLowerCase() === wordText.toLowerCase()) || rows[0];
+    if (!row) return;
+    const p = await invoke("record_answer_cmd", { vocabId: row.id, correct });
+    state.vocabProgressMap.set(row.id, p);
+    const badgeEl = document.querySelector(`[data-level-vocab="${row.id}"]`);
+    if (badgeEl) {
+      badgeEl.className = `badge l${p.level ?? 1}`;
+      badgeEl.textContent = `L${p.level ?? 1} · ${p.points ?? 0}đ`;
+      badgeEl.title = `Cấp ${p.level ?? 1} · ${p.points ?? 0} điểm`;
+    }
+  } catch {
+    /* ignore if word is not in personal study list */
+  }
+}
+
+// --- 1. Overview ---
+async function overview() {
+  if (!(await checkDbStatus())) {
+    return header("Tổng quan", "Kết nối PostgreSQL để xem tiến độ học tập.") + empty("CSDL hiện đang offline.");
+  }
+  const [s, recentRows, progressRows, pendingGens] = await Promise.all([
+    invoke("dashboard_stats_cmd"),
+    invoke("search_vocab_cmd", { q: "", topicId: null }),
+    invoke("get_all_vocab_progress_cmd").catch(() => []),
+    invoke("get_pending_generations_cmd").catch(() => []),
+  ]);
+
+  const progressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
+  state.vocabProgressMap = progressMap;
+  const newest3 = (recentRows || []).slice(0, 3);
+
+  const incompleteCount = (pendingGens || []).reduce((a, g) => a + pendingRemaining(g), 0);
+  const pendingBanner = incompleteCount > 0
+    ? `<div class="banner info" role="status"><span>Bạn có ${incompleteCount} bài tập chưa hoàn thành từ đợt trước</span>${button("Tiếp tục luyện", { to: "practice", style: "primary" })}</div>`
+    : "";
+
+  const minutes = Array.isArray(s.daily_minutes_7d) && s.daily_minutes_7d.length ? s.daily_minutes_7d : [0, 0, 0, 0, 0, 0, 0];
+  const labels = Array.isArray(s.daily_labels_7d) && s.daily_labels_7d.length ? s.daily_labels_7d : ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
+  const maxAxis = Math.max(30, Math.ceil(Math.max(...minutes, 0) / 10) * 10);
+  const chart = `<div class="activity" role="img" aria-label="${minutes.map((x, i) => `${labels[i]} ${x} phút`).join(", ")}">
+    <div class="axis" aria-hidden="true"><span>${maxAxis}</span><span>${Math.round((maxAxis * 2) / 3)}</span><span>${Math.round(maxAxis / 3)}</span><span>0</span></div>
+    <div class="bars" aria-hidden="true">${minutes.map((n, i) => `<div class="bar ${i === minutes.length - 1 ? "highlight" : ""}" style="--height:${Math.max(2, (n / maxAxis) * 100)}%" title="${h(labels[i])} · ${n} phút"></div>`).join("")}</div>
+    <div class="days" aria-hidden="true">${labels.map((x) => `<span>${h(x)}</span>`).join("")}</div></div>`;
+
+  const stats = [
+    [s.vocab_count, "Từ đã lưu", "book_2", ""],
+    [`${s.exercises_done} / ${s.exercises_done + s.exercises_pending}`, "Bài đã làm", "edit_note", "mint"],
+    [`${Math.round(s.total_usage_sec / 60)} phút`, "Thời gian học", "bar_chart", "warm"],
+  ];
+
+  return header("Tổng quan", "Tiến độ học của bạn trong 7 ngày qua.") + pendingBanner + `<div class="stack">
+    <section class="hero" aria-labelledby="hero-title">${sky()}<div class="hero-copy">
+      ${badge("Gợi ý hôm nay")}<h2 class="hero-title" id="hero-title">Luyện nói theo tình huống</h2>
+      <p>Thực hành giao tiếp tiếng Anh theo nhiệm vụ với AI.</p>
+      ${button("Bắt đầu luyện nói", { to: "chat", symbol: "mic", style: "primary" })}
+    </div></section>
+    <div class="grid cols-3 dashboard-stats">${stats.map(([n, label, ic, color]) => `<div class="pane stat">${tile(ic, color)}<div><p>${label}</p><strong>${n}</strong></div></div>`).join("")}</div>
+    <div class="grid split stack-at-tablet">
+      <section class="pane"><div class="pane-head"><h2>Thời gian học</h2>${badge("7 ngày qua")}</div><p class="muted small">Số phút hoạt động mỗi ngày</p>${chart}</section>
+      <section class="pane"><div class="pane-head"><h2>Từ mới lưu</h2>${button("Xem tất cả", { to: "vocabulary", style: "quiet" })}</div>
+      ${dbWordList(newest3, progressMap)}</section>
+    </div></div>`;
 }
 
 // --- 2. Vocabulary ---
-async function loadVocab() {
-  if (!(await checkDbStatus())) return;
-  const [topics] = await invoke("topics_cmd");
-  const topicOptions = `<option value="">All topics</option>` +
-    topics.map((t) => `<option value="${t.id}" ${vocabFilterTopicId === t.id ? "selected" : ""}>${esc(t.icon ?? "")} ${esc(t.name)}</option>`).join("");
+function filteredVocabRows(rows) {
+  return state.onlyStarred ? (rows || []).filter((v) => state.starredIds.includes(v.id)) : (rows || []);
+}
 
-  el("vocab").innerHTML = `
-    <div class="card">
-      <div class="row">
-        <input id="vocab-q" placeholder="Search word, definition, or Vietnamese…" style="flex:1" />
-        <select id="vocab-topic">${topicOptions}</select>
-        <button class="primary" id="vocab-search">Search</button>
+async function vocabulary() {
+  if (!(await checkDbStatus())) return header("Từ vựng", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [[topics], rows, progressRows] = await Promise.all([
+    invoke("topics_cmd"),
+    invoke("search_vocab_cmd", { q: state.query, topicId: state.vocabTopicId }),
+    invoke("get_all_vocab_progress_cmd").catch(() => []),
+  ]);
+  state.dbTopics = topics || [];
+  state.dbVocab = rows || [];
+  state.vocabProgressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
+  const visible = filteredVocabRows(state.dbVocab);
+
+  return header("Từ vựng", "Tra cứu và ôn lại từ đã lưu.", button("Dịch nhanh", { to: "translate", symbol: "translate" })) + `<div class="stack">
+    <section class="pane stack compact">
+      <div class="filters">
+        <label class="field-label"><span>Tìm từ hoặc nghĩa</span><input class="field" id="word-query" type="search" value="${h(state.query)}" placeholder="Ví dụ: compatible"></label>
+        <label class="field-label"><span>Chủ đề</span><select class="field" id="word-topic">
+          <option value="">Tất cả chủ đề</option>
+          ${state.dbTopics.map((t) => `<option value="${t.id}" ${state.vocabTopicId === t.id ? "selected" : ""}>${h(t.icon ? t.icon + " " : "")}${h(t.name)}</option>`).join("")}
+        </select></label>
       </div>
-      <details>
-        <summary style="cursor:pointer; margin-bottom:8px;">+ Add new word</summary>
-        <div class="row">
-          <input id="nv-word" placeholder="Headword (e.g. resilient)" />
-          <input id="nv-pos" placeholder="POS (noun/verb/adj)" style="width:130px" />
-          <input id="nv-def" placeholder="English definition" style="flex:1" />
-          <input id="nv-vi" placeholder="Vietnamese translation" style="flex:1" />
-          <select id="nv-topic"><option value="">No topic</option>${topics.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select>
-          <button class="primary" id="nv-save">Save</button>
+      <div class="pane-head" style="margin-bottom:0">
+        <label class="row"><input type="checkbox" id="only-starred" ${state.onlyStarred ? "checked" : ""}> Chỉ hiện từ đánh dấu</label>
+        ${button("+ Thêm từ mới", { action: "toggle-add-vocab", style: "quiet" })}
+      </div>
+      <form id="add-vocab-form" class="stack compact" ${state.showAddVocab ? "" : "hidden"}>
+        <div class="grid cols-2">
+          <input class="field" name="headword" required placeholder="Từ tiếng Anh (vd: resilient)" />
+          <input class="field" name="pos" placeholder="Từ loại (noun/verb/adj)" />
+          <input class="field" name="definition_en" placeholder="Nghĩa tiếng Anh" />
+          <input class="field" name="translation_vi" placeholder="Nghĩa tiếng Việt" />
         </div>
-      </details>
-    </div>
-    <div class="card"><ul class="clean" id="vocab-list"></ul></div>`;
+        <div class="row">
+          <select class="field" name="topic_id">
+            <option value="">Không gắn chủ đề</option>
+            ${state.dbTopics.map((t) => `<option value="${t.id}">${h(t.name)}</option>`).join("")}
+          </select>
+          <button type="submit" class="btn primary">Lưu từ</button>
+        </div>
+      </form>
+    </section>
+    <section class="pane">
+      <div class="pane-head"><h2>Từ vựng trong CSDL</h2><p id="word-count" class="small muted" role="status">${visible.length} từ</p></div>
+      <div id="word-results">${dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true })}</div>
+    </section>
+  </div>`;
+}
 
-  async function refreshList() {
-    const q = el("vocab").querySelector("#vocab-q").value;
-    const tidVal = el("vocab").querySelector("#vocab-topic").value;
-    vocabFilterTopicId = tidVal ? Number(tidVal) : null;
-    const rows = await invoke("search_vocab_cmd", { q, topicId: vocabFilterTopicId });
-    const ul = el("vocab").querySelector("#vocab-list");
-    ul.innerHTML = rows
-      .map(
-        (v) => `<li>
-          <div>
-            <b>${esc(v.headword)}</b> <span class="muted">${esc(v.pos ?? "")} ${esc(v.pronunciation ?? "")}</span>
-            <div>${esc(v.definition_en ?? "")}</div>
-            <div class="muted">${esc(v.translation_vi ?? "")}</div>
-          </div>
-          <div class="row" style="margin:0">
-            <button class="small" data-speak="${esc(v.headword)}">🔊</button>
-            <button class="small danger" data-del="${v.id}">Delete</button>
-          </div>
-        </li>`
-      )
-      .join("") || `<li class="muted">No vocabulary found.</li>`;
+async function refreshVocabResults() {
+  const rows = await invoke("search_vocab_cmd", { q: state.query, topicId: state.vocabTopicId });
+  state.dbVocab = rows || [];
+  const visible = filteredVocabRows(state.dbVocab);
+  const count = $("#word-count");
+  if (count) count.textContent = `${visible.length} từ`;
+  const res = $("#word-results");
+  if (res) res.innerHTML = dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true });
+}
 
-    ul.querySelectorAll("button[data-speak]").forEach((b) =>
-      b.addEventListener("click", () => speakText(b.dataset.speak))
-    );
-    ul.querySelectorAll("button[data-del]").forEach((b) =>
-      b.addEventListener("click", async () => {
-        await invoke("delete_vocab_cmd", { vocabId: Number(b.dataset.del) });
-        refreshList();
+// --- 3. Mindmap (Lazy Learn CSS Tree + PostgreSQL Topics/Links) ---
+async function mindmap() {
+  if (!(await checkDbStatus())) return header("Sơ đồ chủ đề", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [[topics, links], progressRows] = await Promise.all([
+    invoke("topics_cmd"),
+    invoke("get_all_vocab_progress_cmd").catch(() => []),
+  ]);
+  state.dbTopics = topics || [];
+  state.dbLinks = links || [];
+  state.vocabProgressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
+
+  const countPairs = await Promise.all(
+    state.dbTopics.map((t) =>
+      invoke("search_vocab_cmd", { q: "", topicId: t.id })
+        .then((r) => [t.id, (r || []).length])
+        .catch(() => [t.id, 0])
+    )
+  );
+  state.topicCounts = new Map(countPairs);
+
+  if (!state.selectedTopicId || !state.dbTopics.some((t) => t.id === state.selectedTopicId)) {
+    state.selectedTopicId = state.dbTopics[0]?.id ?? null;
+  }
+
+  const opts = state.dbTopics.map((t) => `<option value="${t.id}">${h((t.icon ? t.icon + " " : "") + t.name)}</option>`).join("");
+  const detailHtml = await buildTopicDetailHtml(state.selectedTopicId);
+
+  return header("Sơ đồ chủ đề", "Chọn một chủ đề để xem các từ được liên kết.", badge(`${state.dbTopics.length} chủ đề`)) + `<div class="grid split">
+    <section class="pane stack compact">
+      <div class="pane-head" style="margin-bottom:0">
+        <h2>Chủ đề học</h2>
+        ${button("+ Chủ đề", { action: "toggle-topic-forms", style: "quiet" })}
+      </div>
+      <div id="topic-forms" class="stack compact" ${state.showTopicForms ? "" : "hidden"}>
+        <form id="add-topic-form" class="row">
+          <input class="field" name="name" required placeholder="Tên chủ đề mới…" />
+          <select class="field" name="parent_id"><option value="">Chủ đề gốc</option>${opts}</select>
+          <button class="btn primary" type="submit">Thêm</button>
+        </form>
+        <form id="add-link-form" class="row">
+          <select class="field" name="from_topic">${opts}</select>
+          <select class="field" name="to_topic">${opts}</select>
+          <input class="field" name="relation" value="related" placeholder="Quan hệ" style="max-width:120px" />
+          <button class="btn" type="submit">Liên kết</button>
+        </form>
+      </div>
+      <div class="mindmap">
+        <div class="core">Từ vựng của bạn</div>
+        ${state.dbTopics
+          .map((t) => {
+            const wc = state.topicCounts.get(t.id) ?? 0;
+            return `<button class="topic" type="button" data-action="pick-topic" data-id="${t.id}" aria-pressed="${t.id === state.selectedTopicId}">
+              ${h((t.icon ? t.icon + " " : "") + t.name)}<span>${wc} từ</span>
+            </button>`;
+          })
+          .join("") || empty("Chưa có chủ đề nào.")}
+      </div>
+    </section>
+    <section class="pane" id="topic-detail">${detailHtml}</section>
+  </div>`;
+}
+
+async function buildTopicDetailHtml(topicId) {
+  const topic = state.dbTopics.find((t) => t.id === topicId);
+  if (!topic) return empty("Chọn một chủ đề để xem từ vựng.");
+  const [vocabRows, exRows] = await Promise.all([
+    invoke("search_vocab_cmd", { q: "", topicId }),
+    invoke("exercises_cmd", { topicId }),
+  ]);
+  const parentTopic = topic.parent_id ? state.dbTopics.find((t) => t.id === topic.parent_id) : null;
+  const childTopics = state.dbTopics.filter((t) => t.parent_id === topic.id);
+  const linkedTopics = state.dbLinks
+    .filter((l) => l.from_topic === topic.id || l.to_topic === topic.id)
+    .map((l) => {
+      const otherId = l.from_topic === topic.id ? l.to_topic : l.from_topic;
+      return { other: state.dbTopics.find((t) => t.id === otherId), relation: l.relation };
+    })
+    .filter((x) => x.other);
+
+  const relChips = [
+    parentTopic ? `<button type="button" class="chip" data-action="pick-topic" data-id="${parentTopic.id}">Thuộc: ${h(parentTopic.name)}</button>` : "",
+    ...childTopics.map((c) => `<button type="button" class="chip" data-action="pick-topic" data-id="${c.id}">Nhánh: ${h(c.name)}</button>`),
+    ...linkedTopics.map((x) => `<button type="button" class="chip" data-action="pick-topic" data-id="${x.other.id}">${h(x.relation)}: ${h(x.other.name)}</button>`),
+  ].filter(Boolean);
+
+  return `
+    <div class="pane-head"><h2>${h((topic.icon ? topic.icon + " " : "") + topic.name)}</h2>${badge(`${vocabRows.length} từ`)}</div>
+    ${relChips.length ? `<div class="chips" style="margin-bottom:12px">${relChips.join("")}</div>` : ""}
+    ${dbWordList(vocabRows, state.vocabProgressMap)}
+    ${exRows.length ? `<div class="stack compact" style="margin-top:14px"><h3>Bài tập (${exRows.length})</h3>
+      <ul class="list">${exRows.map((e) => `<li class="list-item"><span>${h(e.title)}</span>${badge(exerciseTypeMeta(e.type)[0])}</li>`).join("")}</ul></div>` : ""}
+    <div class="actions" style="margin-top:14px">
+      ${button("Mở trong Từ vựng", { action: "topic-words", symbol: "arrow_forward", attr: `data-id="${topic.id}"` })}
+      ${button("Xóa chủ đề", { action: "delete-topic", style: "quiet", attr: `data-id="${topic.id}" data-name="${h(topic.name)}" data-count="${vocabRows.length}"` })}
+    </div>`;
+}
+
+// --- 4. Practice & Exercise Player ---
+async function practice() {
+  if (!(await checkDbStatus())) return header("Bài tập", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [dbExs, [topics], pendingGens] = await Promise.all([
+    invoke("exercises_cmd", { topicId: null }),
+    invoke("topics_cmd").catch(() => [[]]),
+    invoke("get_pending_generations_cmd").catch(() => []),
+  ]);
+  const topicMap = new Map((topics || []).map((t) => [t.id, t.name]));
+  const levelFilter = state.exerciseLevelFilter || 0;
+  const filtered = (dbExs || []).filter((e) => !levelFilter || (e.level ?? 1) === levelFilter);
+
+  const builtinCards = `<section class="pane" style="margin-bottom:16px">
+    <div class="pane-head"><h2>Bài luyện có sẵn</h2>${badge(exercises.length + " bài")}</div>
+    <div class="grid cols-3">${exercises
+      .map((e, idx) => {
+        const [typeLabel, ic, tone] = exerciseTypeMeta(e.type);
+        const qCount = e.questions.length;
+        const estMin = Math.max(1, Math.round((qCount * e.timePerQuestion) / 60));
+        const done = state.attempts[e.id];
+        return `<article class="pane item-card">
+          ${tile(ic, tone)}
+          <div class="row">${badge(typeLabel)} ${badge("Cấp " + e.level, "l" + e.level)} ${badge(e.topic)}${done ? badge(`Đã làm ${done.score}/${done.total}`, "mint") : ""}</div>
+          <h2>${h(e.title)}</h2>
+          <p class="small muted">${qCount} câu hỏi · ~${estMin} phút</p>
+          ${button("Làm bài", { action: "open-exercise", symbol: "arrow_forward", attr: `data-idx="${idx}"`, style: "primary" })}
+        </article>`;
       })
-    );
-  }
+      .join("")}</div></section>`;
 
-  el("vocab").querySelector("#vocab-search").addEventListener("click", refreshList);
-  el("vocab").querySelector("#vocab-topic").addEventListener("change", refreshList);
-  el("vocab").querySelector("#vocab-q").addEventListener("keydown", (e) => { if (e.key === "Enter") refreshList(); });
-  el("vocab").querySelector("#nv-save").addEventListener("click", async () => {
-    const headword = el("vocab").querySelector("#nv-word").value.trim();
-    if (!headword) return;
-    const tid = el("vocab").querySelector("#nv-topic").value;
-    await invoke("add_vocab_cmd", {
-      v: {
-        headword,
-        pos: el("vocab").querySelector("#nv-pos").value.trim() || null,
-        definition_en: el("vocab").querySelector("#nv-def").value.trim() || null,
-        translation_vi: el("vocab").querySelector("#nv-vi").value.trim() || null,
-        source: "manual",
-        topic_ids: tid ? [Number(tid)] : [],
-      },
-    });
-    el("vocab").querySelector("#nv-word").value = "";
-    refreshList();
-  });
+  const filterBar = `<div class="row" role="group" aria-label="Lọc bài tập theo cấp" style="margin-bottom:14px">
+    ${[0, 1, 2, 3].map((l) => button(l === 0 ? "Tất cả" : "Cấp " + l, { action: "filter-level", attr: `data-level="${l}" aria-pressed="${levelFilter === l}"`, style: levelFilter === l ? "primary" : "quiet" })).join("")}
+  </div>`;
 
-  await refreshList();
+  const cards = filtered.length
+    ? `<div class="grid cols-3">${filtered
+        .map((e) => {
+          const [typeLabel, ic, tone] = exerciseTypeMeta(e.type);
+          const lvl = Math.min(3, Math.max(1, e.level ?? 1));
+          const topicName = e.topic_id ? topicMap.get(e.topic_id) : "";
+          const qCount = Array.isArray(e.payload?.questions)
+            ? e.payload.questions.length
+            : Array.isArray(e.payload?.parts?.[0]?.questions)
+            ? e.payload.parts[0].questions.length
+            : 1;
+          return `<article class="pane item-card">
+            ${tile(ic, tone)}
+            <div class="row">${badge(typeLabel)} ${badge("Cấp " + lvl, "l" + lvl)}${topicName ? `<span class="small muted">${h(topicName)}</span>` : ""}</div>
+            <h2>${h(e.title)}</h2>
+            <p class="small muted">${qCount} câu hỏi · ~${Math.max(1, qCount)} phút</p>
+            ${button("Làm bài", { action: "open-db-exercise", symbol: "arrow_forward", attr: `data-id="${e.id}"`, style: "primary" })}
+          </article>`;
+        })
+        .join("")}</div>`
+    : empty("Không có bài nào ở cấp này.");
+
+  const pendingSection = (pendingGens || []).length
+    ? `<section class="pane" style="margin-top:16px"><div class="pane-head"><h2>Đợt bài tập đã tạo</h2>${badge(pendingGens.length + " đợt", "pending")}</div>
+      <ul class="list">${pendingGens.map((g) => `<li class="list-item"><div><span class="list-label">Đợt bài tập #${g.id}</span>
+        <span class="list-meta">còn ${pendingRemaining(g)}/${g.total_count} chưa hoàn thành</span></div>
+        ${pendingRemaining(g) > 0 ? badge("Chưa xong", "pending") : badge("Xong", "mint")}</li>`).join("")}</ul></section>`
+    : "";
+
+  return header(
+    "Bài tập",
+    "Chọn bài luyện từ vựng, ngữ pháp hoặc dịch câu.",
+    button("Tạo đợt bài tập", { action: "gen-exercises-now", symbol: "auto_awesome" })
+  ) + builtinCards + filterBar + cards + pendingSection;
 }
 
-// --- 3. Mindmap (vis-network: parent_id hierarchy + topic_links) ---
-async function loadMindmap() {
-  if (!(await checkDbStatus())) return;
-  const { DataSet } = await import("vis-data/peer");
-  const { Network } = await import("vis-network/peer");
-  const [topics, links] = await invoke("topics_cmd");
+function renderExerciseQuestionsForm(exId, questions, kind) {
+  return `<form id="db-exercise-form" class="stack compact" data-id="${exId}" data-kind="${kind}">
+    ${questions
+      .map(
+        (q, idx) => `<fieldset class="question">
+        <legend lang="en">${idx + 1}. ${h(q.q)}</legend>
+        ${Array.isArray(q.options)
+          ? q.options
+              .map(
+                (opt) => `<label class="choice" lang="en"><input type="radio" name="q${idx}" value="${h(opt)}" required><span>${h(opt)}</span></label>`
+              )
+              .join("")
+          : `<input class="field" name="q${idx}" required lang="en" placeholder="Nhập câu trả lời…">`}
+      </fieldset>`
+      )
+      .join("")}
+    <div><button type="submit" class="btn primary">Nộp bài</button></div>
+    <p id="exercise-feedback" role="status" class="result"></p>
+  </form>`;
+}
 
-  const topicOpts = topics.map((t) => `<option value="${t.id}">${esc(t.icon ?? "📁")} ${esc(t.name)}</option>`).join("");
-  el("mindmap").innerHTML = `
-    <div class="card row">
-      <input id="mm-name" placeholder="New topic name…" />
-      <select id="mm-parent"><option value="">Root topic</option>${topicOpts}</select>
-      <input id="mm-color" type="color" value="#4f8cff" style="width:44px; padding:2px" />
-      <button class="primary" id="mm-add-topic">+ Add Topic</button>
-      <span class="muted">|</span>
-      <select id="mm-from">${topicOpts}</select>
-      <select id="mm-to">${topicOpts}</select>
-      <input id="mm-rel" placeholder="Relation" value="related" style="width:120px" />
-      <button id="mm-add-link">+ Link</button>
-    </div>
-    <div class="split">
-      <div class="card" style="padding:8px"><div id="mindmap-canvas"></div></div>
-      <div class="card" id="mm-inspector"><p class="muted">Click any topic node to inspect its vocabulary & exercises.</p></div>
-    </div>`;
+// --- 4b. Multi-question exercise session flow (guide → question → feedback → results) ---
 
-  function depth(ts, t) {
-    let d = 0, cur = t;
-    while (cur && cur.parent_id) {
-      d++;
-      cur = ts.find((x) => x.id === cur.parent_id);
-      if (!cur || d > 10) break;
+/** Current built-in exercise of the running session, or null. */
+function sessionExercise() {
+  const s = state.session;
+  return s ? exercises[s.exIdx] || null : null;
+}
+
+/** Stop the per-question countdown interval if it is running. */
+function clearSessionTimer() {
+  const s = state.session;
+  if (s?.timerId) {
+    clearInterval(s.timerId);
+    s.timerId = null;
+  }
+}
+
+/** Start a 1s countdown for the current question; ticks update only the timer chip
+ *  (in place, to preserve input focus) and auto-marks the question wrong at 0s.
+ * 1. Reset timeLeft from the exercise config and clear any old interval.
+ * 2. Every second decrement timeLeft and patch the chip text/danger class.
+ * 3. At 0, clear the timer and grade the question as wrong.
+ */
+function startSessionTimer() {
+  const s = state.session;
+  if (!s) return;
+  clearSessionTimer();
+  // 1. Fresh countdown for the current question.
+  s.timeLeft = sessionExercise()?.timePerQuestion ?? 60;
+  s.timerId = setInterval(() => {
+    const cur = state.session;
+    if (!cur || cur.phase !== "question") return;
+    // 2. Tick: decrement and update the chip without a full re-render.
+    cur.timeLeft = Math.max(0, cur.timeLeft - 1);
+    const chip = $("#session-timer");
+    const val = $("#session-timer-val");
+    if (val) val.textContent = `${cur.timeLeft}s`;
+    if (chip) chip.classList.toggle("danger", cur.timeLeft < 10);
+    // 3. Expiry: auto-mark wrong and move to feedback.
+    if (cur.timeLeft <= 0) {
+      clearSessionTimer();
+      void submitSessionAnswer(true);
     }
-    return d;
+  }, 1000);
+}
+
+/** Normalize a free-text answer for comparison: lowercase, strip trailing punctuation. */
+function normalizeSessionAnswer(str) {
+  return String(str ?? "").toLowerCase().replace(/[.!?]+$/g, "").trim();
+}
+
+/** Check a given answer against the question's accepted answer(s). */
+function isSessionAnswerCorrect(q, given) {
+  const accepted = Array.isArray(q.answer) ? q.answer : [q.answer];
+  const norm = normalizeSessionAnswer(given);
+  return accepted.some((a) => normalizeSessionAnswer(a) === norm);
+}
+
+/** XP value of a question: vocab level from the SRS progress map when linked, else exercise level. */
+function sessionQuestionXp(ex, q) {
+  if (q.vocabId != null && state.vocabProgressMap.has(Number(q.vocabId))) {
+    return Number(state.vocabProgressMap.get(Number(q.vocabId))?.level ?? ex.level);
   }
+  return ex.level;
+}
 
-  const nodes = new DataSet(
-    topics.map((t) => ({
-      id: t.id,
-      label: `${t.icon ?? "📁"} ${t.name}`,
-      color: t.color ?? "#4f8cff",
-      level: depth(topics, t),
-    }))
-  );
+/** Grade the current question and enter the feedback phase.
+ * 1. Read the given answer from the choice radios or the text input.
+ * 2. Mark correct unless the timer expired (forcedWrong).
+ * 3. Push the result, record it via record_answer_cmd for the linked vocabId, re-render.
+ */
+async function submitSessionAnswer(forcedWrong = false) {
+  const s = state.session;
+  const ex = sessionExercise();
+  if (!s || !ex || s.phase !== "question") return;
+  const q = ex.questions[s.currentQ];
+  // 1. Collect the given answer from the DOM.
+  let given = "";
+  if (q.type === "choice") {
+    given = document.querySelector('input[name="session-answer"]:checked')?.value || "";
+  } else {
+    given = $("#session-answer-input")?.value || "";
+  }
+  // 2. Grade and stop the countdown.
+  const correct = !forcedWrong && isSessionAnswerCorrect(q, given);
+  clearSessionTimer();
+  s.answers.push({ given, correct, hintUsed: s.hintShown });
+  // 3. SRS point recording for the linked dictionary entry (best effort).
+  if (q.vocabId != null) {
+    try {
+      const p = await invoke("record_answer_cmd", { vocabId: Number(q.vocabId), correct });
+      if (p) state.vocabProgressMap.set(Number(q.vocabId), p);
+    } catch {
+      /* static vocabId may not exist in the DB — ignore */
+    }
+  }
+  s.phase = "feedback";
+  await render();
+}
 
-  // Combine tree edges (parent_id -> id) AND cross-links (from_topic -> to_topic).
-  const parentEdges = topics
-    .filter((t) => t.parent_id != null)
-    .map((t) => ({
-      from: t.parent_id,
-      to: t.id,
-      arrows: "to",
-      dashes: false,
-      color: { color: "#6c8eef" },
-    }));
-  const crossEdges = links.map((l) => ({
-    from: l.from_topic,
-    to: l.to_topic,
-    label: l.relation,
-    dashes: true,
-    arrows: "to",
-    color: { color: "#f2a33c" },
-  }));
+/** Advance after feedback: next question, or results when the last question is done.
+ * 1. On the last question, switch to results and persist the attempt (state.attempts + record_attempt_cmd).
+ * 2. Otherwise increment currentQ, reset the hint, restart the timer.
+ */
+async function nextSessionQuestion() {
+  const s = state.session;
+  const ex = sessionExercise();
+  if (!s || !ex || s.phase !== "feedback") return;
+  clearSessionTimer();
+  if (s.currentQ >= ex.questions.length - 1) {
+    // 1. Session finished: mark exercise as completed and record the attempt.
+    s.phase = "results";
+    const score = s.answers.filter((a) => a.correct).length;
+    state.attempts[ex.id] = { score, total: ex.questions.length, at: Date.now() };
+    writeStorage("exercise_attempts", state.attempts);
+    try {
+      await invoke("record_attempt_cmd", {
+        exerciseId: ex.id,
+        score,
+        maxScore: ex.questions.length,
+        answers: { given: s.answers.map((a) => a.given) },
+        durationSec: Math.max(1, Math.round((Date.now() - s.startedAt) / 1000)),
+      });
+    } catch {
+      /* static exercise id may not exist in the DB — local attempt is still kept */
+    }
+  } else {
+    // 2. Move to the next question with a fresh timer.
+    s.currentQ++;
+    s.hintShown = false;
+    s.phase = "question";
+    startSessionTimer();
+  }
+  await render();
+}
 
-  const net = new Network(
-    el("mindmap").querySelector("#mindmap-canvas"),
-    { nodes, edges: [...parentEdges, ...crossEdges] },
-    { physics: true, layout: { hierarchical: false } }
-  );
+/** Reveal the hint for the current question: counts as used and costs 1 XP. */
+function useSessionHint() {
+  const s = state.session;
+  if (!s || s.phase !== "question" || s.hintShown) return;
+  s.hintShown = true;
+  s.hintsUsed++;
+  void render();
+}
 
-  net.on("selectNode", async (params) => {
-    const tid = params.nodes[0];
-    const topic = topics.find((t) => t.id === tid);
-    if (!topic) return;
-    const vocabRows = await invoke("search_vocab_cmd", { q: "", topicId: tid });
-    const exRows = await invoke("exercises_cmd", { topicId: tid });
-    const insp = el("mindmap").querySelector("#mm-inspector");
-    insp.innerHTML = `
-      <h3>${esc(topic.icon ?? "📁")} ${esc(topic.name)}</h3>
+/** Open a built-in exercise: reset the session and show the guide screen first. */
+function openExerciseSession(exIdx) {
+  clearSessionTimer();
+  const ex = exercises[exIdx];
+  if (!ex) return;
+  state.activeExercise = null;
+  state.session = {
+    exIdx,
+    currentQ: 0,
+    answers: [],
+    hintsUsed: 0,
+    hintShown: false,
+    startedAt: Date.now(),
+    timeLeft: ex.timePerQuestion,
+    timerId: null,
+    phase: "guide",
+  };
+  go("exercise");
+}
+
+/** Restart the current session from the guide screen. */
+function restartExerciseSession() {
+  const s = state.session;
+  if (s) openExerciseSession(s.exIdx);
+}
+
+/** Leave the exercise view: stop the timer, clear session state, back to practice. */
+function backToPractice() {
+  clearSessionTimer();
+  state.session = null;
+  state.activeExercise = null;
+  go("practice");
+}
+
+/** Navigation dots under the question: answered dots colored by result, current highlighted. */
+function sessionDotsHtml(s, total) {
+  const dots = Array.from({ length: total }, (_, i) => {
+    let cls = "dot";
+    if (i < s.currentQ && s.answers[i]) cls += s.answers[i].correct ? " correct" : " wrong";
+    else if (i === s.currentQ && s.phase === "question") cls += " current";
+    return `<span class="${cls}"></span>`;
+  }).join("");
+  return `<div class="question-dots" aria-hidden="true">${dots}</div>`;
+}
+
+/** Guide screen: exercise meta, rules, and the start button. */
+function renderSessionGuide(ex, typeLabel) {
+  const qCount = ex.questions.length;
+  const estMin = Math.max(1, Math.round((qCount * ex.timePerQuestion) / 60));
+  return header(ex.title, typeLabel, back("practice")) + `<section class="pane guide-card">
+    <h2>${h(ex.title)}</h2>
+    <div class="row" style="justify-content:center">${badge(typeLabel)} ${badge("Cấp " + ex.level, "l" + ex.level)} ${badge(ex.topic)}</div>
+    <div class="meta">
+      <span>${icon("quiz")} ${qCount} câu hỏi</span>
+      <span>${icon("schedule")} ${ex.timePerQuestion}s / câu</span>
+      <span>${icon("timer")} ~${estMin} phút</span>
+    </div>
+    <ul class="list" style="text-align:left;max-width:440px;margin:0 auto">
+      <li class="list-item"><span>Mỗi câu có timer ${ex.timePerQuestion}s — hết giờ tự động tính sai.</span></li>
+      <li class="list-item"><span>${icon("lightbulb")} Hint giảm 1 XP mỗi lần dùng.</span></li>
+      <li class="list-item"><span>Trả lời đúng +XP theo cấp từ vựng.</span></li>
+    </ul>
+    <div class="actions" style="justify-content:center;margin-top:16px">
+      ${button("Bắt đầu làm bài", { action: "start-session", symbol: "play_arrow", style: "primary" })}
+    </div>
+  </section>`;
+}
+
+/** Question screen: top bar (counter + progress + timer), prompt, input, hint, submit. */
+function renderSessionQuestion(ex, typeLabel) {
+  const s = state.session;
+  const total = ex.questions.length;
+  const q = ex.questions[s.currentQ];
+  const pct = Math.round(((s.currentQ + 1) / total) * 100);
+  const inputHtml = q.type === "choice"
+    ? `<fieldset class="question">${(q.options || [])
+        .map((o) => `<label class="choice" lang="en"><input type="radio" name="session-answer" value="${h(o)}"><span>${h(o)}</span></label>`)
+        .join("")}</fieldset>`
+    : `<label class="field-label"><span>Câu trả lời</span><input class="field" id="session-answer-input" lang="en" autocomplete="off" placeholder="Nhập câu trả lời…"></label>`;
+  return header(ex.title, typeLabel, back("practice")) + `
+    <div class="session-topbar">
+      <strong>Câu ${s.currentQ + 1}/${total}</strong>
+      <div class="progress-track" role="progressbar" aria-valuenow="${s.currentQ + 1}" aria-valuemin="0" aria-valuemax="${total}"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <span class="timer-chip${s.timeLeft < 10 ? " danger" : ""}" id="session-timer">${icon("schedule")}<span id="session-timer-val">${s.timeLeft}s</span></span>
+    </div>
+    <section class="pane stack">
+      <h2 lang="en">${h(q.prompt)}</h2>
+      ${inputHtml}
+      ${s.hintShown ? `<p class="explanation-box">${icon("lightbulb")} Gợi ý: ${h(q.hint)} <span class="muted">(-1 XP)</span></p>` : ""}
       <div class="row">
-        <button class="primary small" id="mm-filter-vocab">Open in Vocabulary (${vocabRows.length})</button>
-        <button class="danger small" id="mm-del-topic">Delete Topic</button>
+        ${button("Gợi ý", { action: "use-hint", symbol: "lightbulb", style: "hint-btn", attr: s.hintShown ? "disabled" : "" })}
+        ${button("Nộp bài", { action: "submit-answer", symbol: "check", style: "primary" })}
       </div>
-      <h4>Vocabulary (${vocabRows.length})</h4>
-      <ul class="clean">${vocabRows.map((v) => `<li><b>${esc(v.headword)}</b> <span class="muted">${esc(v.translation_vi ?? "")}</span></li>`).join("") || "<li class='muted'>None</li>"}</ul>
-      <h4>Exercises (${exRows.length})</h4>
-      <ul class="clean">${exRows.map((e) => `<li>${esc(e.title)} <span class="badge">${esc(e.type)}</span></li>`).join("") || "<li class='muted'>None</li>"}</ul>`;
-    insp.querySelector("#mm-filter-vocab").addEventListener("click", () => {
-      vocabFilterTopicId = tid;
-      switchTab("vocab");
-    });
-    insp.querySelector("#mm-del-topic").addEventListener("click", async () => {
-      await invoke("delete_topic_cmd", { id: tid });
-      loadMindmap();
-    });
-  });
-
-  el("mindmap").querySelector("#mm-add-topic").addEventListener("click", async () => {
-    const name = el("mindmap").querySelector("#mm-name").value.trim();
-    if (!name) return;
-    const parentVal = el("mindmap").querySelector("#mm-parent").value;
-    await invoke("create_topic_cmd", {
-      name,
-      parentId: parentVal ? Number(parentVal) : null,
-      icon: "📌",
-      color: el("mindmap").querySelector("#mm-color").value,
-    });
-    loadMindmap();
-  });
-
-  el("mindmap").querySelector("#mm-add-link").addEventListener("click", async () => {
-    const fromTopic = Number(el("mindmap").querySelector("#mm-from").value);
-    const toTopic = Number(el("mindmap").querySelector("#mm-to").value);
-    const relation = el("mindmap").querySelector("#mm-rel").value.trim() || "related";
-    if (!fromTopic || !toTopic || fromTopic === toTopic) return;
-    await invoke("create_topic_link_cmd", { fromTopic, toTopic, relation });
-    loadMindmap();
-  });
+      ${sessionDotsHtml(s, total)}
+    </section>`;
 }
 
-// --- 4. Exercises ---
-async function loadExercises() {
-  if (!(await checkDbStatus())) return;
-  const exs = await invoke("exercises_cmd", { topicId: null });
-  el("exercises").innerHTML = `
-    <div class="split">
-      <div class="card">
-        <h3>Exercise Suite</h3>
-        <ul class="clean" id="ex-list">
-          ${exs.map((e) => `<li><div><b>${esc(e.title)}</b><div><span class="badge">${esc(e.type)}</span></div></div><button class="primary small" data-eid="${e.id}">Do</button></li>`).join("")}
-        </ul>
+/** Feedback screen: green/red verdict, correct answer, explanation, next button. */
+function renderSessionFeedback(ex, typeLabel) {
+  const s = state.session;
+  const total = ex.questions.length;
+  const q = ex.questions[s.currentQ];
+  const last = s.answers[s.answers.length - 1] || { given: "", correct: false };
+  const accepted = Array.isArray(q.answer) ? q.answer : [q.answer];
+  const isLast = s.currentQ >= total - 1;
+  const pct = Math.round(((s.currentQ + 1) / total) * 100);
+  return header(ex.title, typeLabel, back("practice")) + `
+    <div class="session-topbar">
+      <strong>Câu ${s.currentQ + 1}/${total}</strong>
+      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+      <span class="timer-chip">${icon("check")}</span>
+    </div>
+    <section class="pane stack">
+      <div class="feedback ${last.correct ? "correct" : "wrong"}" role="status">
+        <strong>${last.correct ? "Chính xác!" : "Chưa đúng."}</strong>
+        <div>Đáp án đúng: <b lang="en">${h(accepted.join(" / "))}</b>${last.given && !last.correct ? ` — bạn trả lời: <b lang="en">${h(last.given)}</b>` : ""}</div>
       </div>
-      <div id="ex-player" class="card"><p class="muted">Select an exercise on the left to start.</p></div>
-    </div>`;
-
-  el("exercises").querySelectorAll("button[data-eid]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const ex = exs.find((x) => x.id === Number(b.dataset.eid));
-      if (ex) renderExercise(ex);
-    });
-  });
+      <div class="explanation-box"><b>Giải thích:</b> ${h(q.explanation)}</div>
+      <div class="actions">
+        ${button(isLast ? "Xem kết quả" : "Câu tiếp theo", { action: "next-question", symbol: "arrow_forward", style: "primary" })}
+      </div>
+      ${sessionDotsHtml(s, total)}
+    </section>`;
 }
 
-function renderExercise(ex) {
-  const player = el("exercises").querySelector("#ex-player");
+/** Results screen: animated score ring, stats, per-question review, restart/back buttons. */
+function renderSessionResults(ex, typeLabel) {
+  const s = state.session;
+  const total = ex.questions.length;
+  const score = s.answers.filter((a) => a.correct).length;
+  const pct = Math.round((score / total) * 100);
+  const elapsedSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
+  const xp = s.answers.reduce((sum, a, i) => sum + (a.correct ? sessionQuestionXp(ex, ex.questions[i]) : 0), 0) - s.hintsUsed;
+  const r = 52;
+  const circ = 2 * Math.PI * r;
+  const ring = `<svg class="score-ring" width="140" height="140" viewBox="0 0 140 140" role="img" aria-label="Đúng ${pct}%">
+    <circle cx="70" cy="70" r="${r}" fill="none" stroke="var(--line)" stroke-width="12"/>
+    <circle cx="70" cy="70" r="${r}" fill="none" stroke="var(--mint)" stroke-width="12" stroke-linecap="round"
+      stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - pct / 100)).toFixed(2)}"
+      transform="rotate(-90 70 70)" style="transition:stroke-dashoffset .8s ease"/>
+    <text x="70" y="68" text-anchor="middle" font-size="26" font-weight="700" fill="var(--text)">${pct}%</text>
+    <text x="70" y="90" text-anchor="middle" font-size="12" fill="var(--muted)">${score}/${total} câu</text>
+  </svg>`;
+  const stats = [
+    [`${score}/${total}`, "Điểm"],
+    [`${pct}%`, "Độ chính xác"],
+    [`${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, "0")}`, "Thời gian"],
+    [`${s.hintsUsed}`, "Hint đã dùng"],
+    [`${xp} XP`, "Điểm kinh nghiệm"],
+  ];
+  const review = ex.questions
+    .map((q, i) => {
+      const a = s.answers[i] || { given: "", correct: false };
+      const accepted = Array.isArray(q.answer) ? q.answer : [q.answer];
+      return `<li class="list-item">
+        <div>
+          <span class="list-label">${i + 1}. <span lang="en">${h(q.prompt)}</span> ${a.correct ? icon("check") : badge("Sai", "pending")}</span>
+          <span class="list-meta">Bạn trả lời: <b lang="en">${h(a.given || "—")}</b> · Đáp án: <b lang="en">${h(accepted.join(" / "))}</b></span>
+          <span class="list-meta">${h(q.explanation)}</span>
+        </div>
+      </li>`;
+    })
+    .join("");
+  return header(ex.title, typeLabel, back("practice")) + `<div class="stack">
+    <section class="pane result-card">
+      <h2>Kết quả bài làm</h2>
+      ${ring}
+      <div class="grid cols-3" style="margin-top:16px">${stats.map(([n, label]) => `<div class="pane stat"><strong>${h(n)}</strong><p class="muted small">${h(label)}</p></div>`).join("")}</div>
+      <div class="actions" style="justify-content:center;margin-top:16px">
+        ${button("Làm lại", { action: "restart-session", symbol: "replay", style: "primary" })}
+        ${button("Quay lại", { action: "back-to-practice", symbol: "arrow_back", style: "quiet" })}
+      </div>
+    </section>
+    <section class="pane">
+      <div class="pane-head"><h2>Xem lại từng câu</h2>${badge(total + " câu")}</div>
+      <ul class="list">${review}</ul>
+    </section>
+  </div>`;
+}
+
+/** Render the exercise route for the running session according to its phase. */
+function renderSession() {
+  const s = state.session;
+  const ex = sessionExercise();
+  if (!s || !ex) return header("Làm bài", "Chưa chọn bài tập.", back("practice")) + empty("Hãy chọn một bài từ danh sách.");
+  const [typeLabel] = exerciseTypeMeta(ex.type);
+  if (s.phase === "guide") return renderSessionGuide(ex, typeLabel);
+  if (s.phase === "question") return renderSessionQuestion(ex, typeLabel);
+  if (s.phase === "feedback") return renderSessionFeedback(ex, typeLabel);
+  return renderSessionResults(ex, typeLabel);
+}
+
+function exercise() {
+  if (state.session) return renderSession();
+  const ex = state.activeExercise;
+  if (!ex) return header("Làm bài", "Chưa chọn bài tập.", back("practice")) + empty("Hãy chọn một bài từ danh sách.");
+  const [typeLabel] = exerciseTypeMeta(ex.type);
   const p = ex.payload || {};
-  const startedAt = Date.now();
 
   if (ex.type === "ai_conversation") {
-    player.innerHTML = `<h3>${esc(ex.title)}</h3><p>${esc(p.scenario ?? "Role-play conversation")}</p>
-      <button class="primary" id="ex-go-chat">Start in AI Chat</button>`;
-    player.querySelector("#ex-go-chat").addEventListener("click", () => switchTab("chat"));
-    return;
+    const scenario = p.scenario ?? "Thực hành hội thoại tiếng Anh theo tình huống.";
+    return header(ex.title, typeLabel, back("practice")) + `<section class="pane stack prose">
+      <h2>Tình huống luyện nói</h2>
+      <p>${h(scenario)}</p>
+      <div>${button("Bắt đầu luyện nói", { action: "start-chat-from-exercise", symbol: "mic", style: "primary", attr: `data-scenario="${h(scenario)}"` })}</div>
+    </section>`;
   }
 
-  if (ex.type === "ielts_reading" || ex.type === "ielts_listening") {
-    const questions = p.questions || (p.parts?.[0]?.questions ?? []);
-    const passage = (p.passages || []).join("\n\n") || p.parts?.[0]?.transcript || "";
-    player.innerHTML = `<h3>${esc(ex.title)}</h3>
-      <div style="max-height:180px; overflow-y:auto; margin-bottom:10px; white-space:pre-wrap" class="muted">${esc(passage)}</div>
-      ${questions.map((q, idx) => `<div style="margin-bottom:8px"><div>${idx + 1}. ${esc(q.q)}</div><input class="ex-q-ans" data-idx="${idx}" placeholder="Your answer…" /></div>`).join("")}
-      <button class="primary" id="ex-submit">Submit</button><p id="ex-result"></p>`;
-    player.querySelector("#ex-submit").addEventListener("click", async () => {
-      let score = 0;
-      const given = [];
-      questions.forEach((q, idx) => {
-        const val = player.querySelector(`.ex-q-ans[data-idx="${idx}"]`).value.trim();
-        given.push(val);
-        if (val.toLowerCase() === String(q.a ?? q.answer ?? "").trim().toLowerCase()) score++;
-      });
-      const dur = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      player.querySelector("#ex-result").textContent = `Score: ${score}/${questions.length} (${dur}s)`;
-      await invoke("record_attempt_cmd", { exerciseId: ex.id, score, maxScore: Math.max(1, questions.length), answers: { given }, durationSec: dur });
-    });
-    return;
-  }
-
-  const options = Array.isArray(p.options) ? p.options : null;
-  const promptText = p.prompt ?? p.sentence ?? JSON.stringify(p);
-  const answer = String(p.answer ?? "");
-
-  player.innerHTML = `<h3>${esc(ex.title)}</h3>
-    <p>${esc(promptText)}</p>
-    ${p.hint ? `<p class="muted">Hint: ${esc(p.hint)}</p>` : ""}
-    ${options ? `<div class="row">${options.map((o) => `<button class="ex-opt" data-val="${esc(o)}">${esc(o)}</button>`).join("")}</div>` : `<input id="ex-answer" placeholder="Type your answer…" />`}
-    <div style="margin-top:10px"><button class="primary" id="ex-submit">Submit</button></div>
-    <p id="ex-result"></p>`;
-
-  let selectedOpt = "";
-  player.querySelectorAll(".ex-opt").forEach((b) =>
-    b.addEventListener("click", () => {
-      selectedOpt = b.dataset.val;
-      player.querySelectorAll(".ex-opt").forEach((x) => x.classList.toggle("primary", x === b));
-    })
-  );
-
-  player.querySelector("#ex-submit").addEventListener("click", async () => {
-    const given = options ? selectedOpt : player.querySelector("#ex-answer").value.trim();
-    const ok = given.toLowerCase() === answer.trim().toLowerCase();
-    const dur = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-    player.querySelector("#ex-result").textContent = ok ? "✅ Correct" : `❌ Expected: ${answer}`;
-    await invoke("record_attempt_cmd", { exerciseId: ex.id, score: ok ? 1 : 0, maxScore: 1, answers: { given }, durationSec: dur });
-  });
-}
-
-// --- 5. IELTS Exam Mode ---
-let ieltsTimer = null;
-async function loadIelts() {
-  if (!(await checkDbStatus())) return;
-  const tests = await invoke("ielts_tests_cmd", { skill: null });
-  el("ielts").innerHTML = `
-    <div class="split">
-      <div class="card">
-        <h3>IELTS Practice Tests</h3>
-        <ul class="clean">
-          ${tests.map((t) => `<li><div><b>${esc(t.title)}</b> <span class="badge">${esc(t.skill)} · ${t.duration_min}m</span></div><button class="primary small" data-tid="${t.id}">Start</button></li>`).join("")}
-        </ul>
-      </div>
-      <div id="ielts-player" class="card"><p class="muted">Select a Reading or Listening test to begin.</p></div>
+  if (ex.type === "ielts_reading") {
+    const questions = p.questions || p.parts?.[0]?.questions || [];
+    const passageText = (p.passages || []).join("\n\n") || p.passage || "";
+    return header(ex.title, typeLabel, back("practice")) + `<div class="grid split">
+      <section class="pane prose" style="white-space:pre-wrap"><h2>Bài đọc</h2><div lang="en">${h(passageText)}</div></section>
+      <section class="pane"><div class="pane-head"><h2>Câu hỏi</h2>${badge(questions.length + " câu")}</div>
+        ${renderExerciseQuestionsForm(ex.id, questions, "multi")}
+      </section>
     </div>`;
-
-  el("ielts").querySelectorAll("button[data-tid]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const test = tests.find((x) => x.id === Number(b.dataset.tid));
-      if (test) startIeltsTest(test);
-    });
-  });
-}
-
-function startIeltsTest(test) {
-  if (ieltsTimer) clearInterval(ieltsTimer);
-  const player = el("ielts").querySelector("#ielts-player");
-  let remaining = (test.duration_min || 30) * 60;
-  let audioPlayed = false;
-  const parts = Array.isArray(test.parts) ? test.parts : [];
-
-  player.innerHTML = `
-    <div class="row" style="justify-content:space-between">
-      <h3 style="margin:0">${esc(test.title)}</h3>
-      <span class="badge" id="ielts-clock"></span>
-    </div>
-    ${test.skill === "listening" ? `<div class="row"><button class="primary small" id="ielts-play">▶ Play Recording (1x only)</button><span id="ielts-audio-st" class="muted"></span></div>` : ""}
-    ${parts.map((pt, pi) => `
-      <div style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border)">
-        <b>Part ${pt.part ?? pi + 1}${pt.title ? `: ${esc(pt.title)}` : ""}</b>
-        ${pt.passage ? `<p style="white-space:pre-wrap">${esc(pt.passage)}</p>` : ""}
-        ${(pt.questions || []).map((q, qi) => `
-          <div style="margin:8px 0">
-            <div>${qi + 1}. ${esc(q.q)} <span class="muted">[${esc(q.type || "short_answer")}]</span></div>
-            ${q.type === "true_false_not_given"
-              ? `<select class="ielts-ans" data-p="${pi}" data-q="${qi}"><option value="">Select…</option><option value="TRUE">TRUE</option><option value="FALSE">FALSE</option><option value="NOT GIVEN">NOT GIVEN</option></select>`
-              : `<input class="ielts-ans" data-p="${pi}" data-q="${qi}" placeholder="Answer…" />`}
-          </div>`).join("")}
-      </div>`).join("")}
-    <button class="primary" id="ielts-submit">Grade Test</button>
-    <p id="ielts-score"></p>`;
-
-  const clock = player.querySelector("#ielts-clock");
-  const updateClock = () => {
-    const m = Math.floor(remaining / 60);
-    const s = String(remaining % 60).padStart(2, "0");
-    clock.textContent = `⏱ ${m}:${s}`;
-  };
-  updateClock();
-  ieltsTimer = setInterval(() => {
-    if (remaining > 0) remaining--;
-    updateClock();
-  }, 1000);
-
-  if (test.skill === "listening") {
-    const playBtn = player.querySelector("#ielts-play");
-    playBtn.addEventListener("click", async () => {
-      if (audioPlayed) return;
-      audioPlayed = true;
-      playBtn.disabled = true;
-      player.querySelector("#ielts-audio-st").textContent = "Playing once (IELTS rule)…";
-      if (test.audio_url) {
-        const audio = new Audio(test.audio_url);
-        audio.play();
-      } else {
-        const scriptText = parts.map((p) => p.transcript || "").join(". ");
-        await playTts(scriptText);
-      }
-      player.querySelector("#ielts-audio-st").textContent = "Recording finished (replay locked).";
-    });
   }
 
-  player.querySelector("#ielts-submit").addEventListener("click", () => {
-    if (ieltsTimer) clearInterval(ieltsTimer);
-    let score = 0, total = 0;
-    parts.forEach((pt, pi) => {
-      (pt.questions || []).forEach((q, qi) => {
-        total++;
-        const inp = player.querySelector(`.ielts-ans[data-p="${pi}"][data-q="${qi}"]`);
-        if (inp && inp.value.trim().toLowerCase() === String(q.answer ?? "").trim().toLowerCase()) score++;
-      });
+  if (ex.type === "ielts_listening") {
+    const questions = p.questions || p.parts?.[0]?.questions || [];
+    const transcript = p.transcript || p.parts?.[0]?.transcript || "";
+    return header(ex.title, typeLabel, back("practice")) + `<div class="grid split">
+      <section class="pane"><div class="pane-head"><h2>Đoạn nghe</h2>${tile("headphones", "mint")}</div>
+        <div class="audio-box">
+          ${button("Phát đoạn nghe", { action: "speak-db", symbol: "volume_up", style: "primary", attr: `data-text="${h(transcript)}"` })}
+          <span class="muted small">Nghe câu hỏi và điền đáp án</span>
+        </div>
+        ${transcript ? `<details><summary>Transcript luyện tập</summary><p class="prose" lang="en">${h(transcript)}</p></details>` : ""}
+      </section>
+      <section class="pane"><div class="pane-head"><h2>Câu hỏi</h2>${badge(questions.length + " câu")}</div>
+        ${renderExerciseQuestionsForm(ex.id, questions, "multi")}
+      </section>
+    </div>`;
+  }
+
+  const promptText = p.prompt ?? p.sentence ?? p.source_en ?? "";
+  const options = Array.isArray(p.options) ? p.options : null;
+  return header(ex.title, typeLabel, back("practice")) + `<section class="pane stack prose">
+    <h2>Trả lời câu hỏi</h2>
+    <p lang="en">${h(promptText)}</p>
+    ${p.hint ? `<p class="muted small">Gợi ý: ${h(p.hint)}</p>` : ""}
+    <form id="db-exercise-form" class="stack compact" data-id="${ex.id}" data-kind="single">
+      ${options
+        ? `<fieldset class="question">${options.map((o) => `<label class="choice" lang="en"><input type="radio" name="answer" value="${h(o)}" required><span>${h(o)}</span></label>`).join("")}</fieldset>`
+        : `<label class="field-label"><span>Câu trả lời</span><input required class="field" name="answer" lang="en" placeholder="Nhập câu trả lời"></label>`}
+      <div><button type="submit" class="btn primary">Nộp bài</button></div>
+      <p id="exercise-feedback" role="status" class="result"></p>
+    </form></section>`;
+}
+
+// --- 5. IELTS Exam Mode (session flow: guide → test → results) ---
+
+/** Flatten a test's parts into an ordered question list with stable keys `p{part}_q{i}`.
+ * 1. Walk each part's questions in order.
+ * 2. Attach a stable key so answers can be saved per question across navigation.
+ */
+function ieltsFlatQuestions(t) {
+  const parts = Array.isArray(t.parts) ? t.parts : [];
+  const flat = [];
+  parts.forEach((pt, pi) => {
+    (pt.questions || []).forEach((q, qi) => {
+      flat.push({ ...q, key: `p${pi}_q${qi}` });
     });
-    player.querySelector("#ielts-score").textContent = `Result: ${score} / ${total}`;
   });
+  return flat;
+}
+
+function ieltsTimeLimitMin(s) {
+  return s.test.duration_min || (s.kind === "reading" ? 60 : 30);
+}
+
+function fmtClock(sec) {
+  return `${Math.floor(sec / 60)}:${String(Math.max(0, sec) % 60).padStart(2, "0")}`;
+}
+
+/** Create a fresh IELTS session in the guide phase (timer not started yet). */
+function newIeltsSession(t, kind) {
+  stopIeltsTimer();
+  return {
+    kind,
+    test: t,
+    questions: ieltsFlatQuestions(t),
+    currentQ: 0,
+    answers: {},
+    startedAt: null,
+    timeLeft: (t.duration_min || (kind === "reading" ? 60 : 30)) * 60,
+    timerId: null,
+    phase: "guide",
+    played: false,
+    result: null,
+  };
+}
+
+function stopIeltsTimer() {
+  const s = state.ieltsSession;
+  if (s?.timerId) clearInterval(s.timerId);
+  if (s) s.timerId = null;
+}
+
+/** Band estimate from raw score using the IELTS conversion table (per skill). */
+function ieltsBandEstimate(kind, score) {
+  const table =
+    kind === "listening"
+      ? [[35, 8.0], [32, 7.5], [30, 7.0], [27, 6.5], [23, 6.0]]
+      : [[35, 8.0], [33, 7.5], [30, 7.0], [27, 6.5], [23, 6.0]];
+  for (const [min, band] of table) if (score >= min) return band;
+  return 5.5;
+}
+
+/** Move guide → test: stamp start time and start the countdown (auto-submits at 0). */
+function beginIeltsTest() {
+  const s = state.ieltsSession;
+  if (!s || s.phase !== "guide") return;
+  s.phase = "test";
+  s.currentQ = 0;
+  s.startedAt = Date.now();
+  s.timeLeft = ieltsTimeLimitMin(s) * 60;
+  s.timerId = setInterval(ieltsTick, 1000);
+  void render();
+}
+
+function ieltsTick() {
+  const s = state.ieltsSession;
+  if (!s || s.phase !== "test") return;
+  if (s.timeLeft > 0) s.timeLeft--;
+  // Update only the chip in place so an in-progress text input keeps focus.
+  const chip = $("#ielts-timer-chip");
+  if (chip) {
+    chip.textContent = "⏱ " + fmtClock(s.timeLeft);
+    chip.classList.toggle("danger", s.timeLeft <= 60);
+  }
+  if (s.timeLeft <= 0) {
+    stopIeltsTimer();
+    void submitIelts(true);
+  }
+}
+
+/** Grade all answers, record vocab progress per answer, and move to results phase.
+ * 1. Compare each saved answer (case-insensitive) against the answer key.
+ * 2. Call record_answer_cmd for each question's answer word when one exists.
+ * 3. Store score / band / per-question review on the session and re-render.
+ */
+async function submitIelts(auto = false) {
+  const s = state.ieltsSession;
+  if (!s || s.phase !== "test") return;
+  stopIeltsTimer();
+  let score = 0;
+  const review = s.questions.map((q, i) => {
+    const given = String(s.answers[q.key] ?? "").trim();
+    const ans = String(q.answer ?? "").trim();
+    const ok = ans !== "" && given.toLowerCase() === ans.toLowerCase();
+    if (ok) score++;
+    if (ans) void recordAnswerForWord(ans, ok);
+    return { n: q.n ?? i + 1, q: q.q, given, answer: ans, ok };
+  });
+  s.phase = "results";
+  s.result = {
+    auto,
+    score,
+    total: s.questions.length,
+    timeUsedSec: s.startedAt ? Math.round((Date.now() - s.startedAt) / 1000) : 0,
+    band: ieltsBandEstimate(s.kind, score),
+    review,
+  };
+  if (state.route === "reading" || state.route === "listening") void render();
+}
+
+function ieltsSkillLabel(kind) {
+  return kind === "listening" ? "Listening" : "Reading";
+}
+
+/** Guide screen: title, skill, band target, question count, time limit, rules, start button. */
+function ieltsGuideHtml(s) {
+  const t = s.test;
+  const mins = ieltsTimeLimitMin(s);
+  return header(t.title, `IELTS ${ieltsSkillLabel(s.kind)} · Đề luyện`, back("ielts")) + `<section class="pane guide-card stack compact" style="max-width:620px">
+    <h2>${h(t.title)}</h2>
+    <div class="meta">
+      <span>Kỹ năng: <b>IELTS ${ieltsSkillLabel(s.kind)}</b></span>
+      <span>Band mục tiêu: <b>${Number(t.band_target ?? 7).toFixed(1)}</b></span>
+      <span>Số câu: <b>${s.questions.length}</b></span>
+      <span>Thời gian: <b>${mins} phút</b></span>
+    </div>
+    <ul class="prose small muted" style="text-align:left">
+      ${s.kind === "listening" ? "<li>Đoạn nghe chỉ được phát <b>1 lượt</b> duy nhất.</li>" : ""}
+      <li>Đồng hồ bắt đầu tính khi bạn nhấn <b>Bắt đầu</b>.</li>
+      <li>Khi hết giờ, bài làm sẽ tự động được nộp.</li>
+      <li>Bạn có thể nhảy giữa các câu bằng các chấm điều hướng bên trên câu hỏi.</li>
+    </ul>
+    <div>${button("Bắt đầu", { action: "start-ielts", symbol: "play_arrow", style: "primary" })}</div>
+  </section>`;
+}
+
+/** Top bar shared by the test screen: "Câu X/Y" label + progress bar + timer chip + nav dots. */
+function ieltsProgressHtml(s) {
+  const total = s.questions.length;
+  const idx = s.currentQ;
+  const answered = s.questions.filter((q) => String(s.answers[q.key] ?? "").trim() !== "").length;
+  const pct = total ? Math.round(((idx + 1) / total) * 100) : 0;
+  return `<div class="session-topbar">
+    <span class="small" id="ielts-progress-label" role="status">Câu ${idx + 1}/${total}</span>
+    <div class="progress-track" aria-hidden="true"><div class="progress-fill" style="width:${pct}%"></div></div>
+    <span class="timer-chip ${s.timeLeft <= 60 ? "danger" : ""}" id="ielts-timer-chip">⏱ ${fmtClock(s.timeLeft)}</span>
+  </div>
+  <div class="question-dots" role="group" aria-label="Điều hướng câu hỏi">
+    ${s.questions
+      .map((q, i) => {
+        const cls = ["dot", i === idx ? "current" : "", String(s.answers[q.key] ?? "").trim() !== "" ? "correct" : ""].join(" ");
+        return `<button type="button" class="${cls}" data-action="ielts-goto" data-q="${i}" aria-label="Câu ${i + 1}${String(s.answers[q.key] ?? "").trim() !== "" ? " (đã trả lời)" : ""}"></button>`;
+      })
+      .join("")}
+  </div>
+  <p class="small muted" id="ielts-answered-label" role="status">Đã trả lời ${answered}/${total}</p>`;
+}
+
+/** One question with its choices; inputs carry data-action="ielts-answer" for the change listener. */
+function ieltsQuestionHtml(s) {
+  const q = s.questions[s.currentQ];
+  if (!q) return empty("Đề chưa có câu hỏi nào.");
+  const idx = s.currentQ;
+  const saved = String(s.answers[q.key] ?? "");
+  const qType = q.type || "short_answer";
+  const choices = Array.isArray(q.options)
+    ? q.options
+    : qType === "true_false_not_given"
+    ? ["TRUE", "FALSE", "NOT GIVEN"]
+    : qType === "yes_no_not_given"
+    ? ["YES", "NO", "NOT GIVEN"]
+    : null;
+  const total = s.questions.length;
+  return `<fieldset class="question">
+    <legend lang="en">${q.n ?? idx + 1}. ${h(q.q)}</legend>
+    ${choices
+      ? choices
+          .map(
+            (opt) => `<label class="choice" lang="en"><input type="radio" name="ielts-current-q" value="${h(opt)}" data-action="ielts-answer" data-key="${q.key}" ${saved === opt ? "checked" : ""}><span>${h(opt)}</span></label>`
+          )
+          .join("")
+      : `<input class="field" value="${h(saved)}" data-action="ielts-answer" data-key="${q.key}" lang="en" placeholder="Nhập đáp án…">`}
+  </fieldset>
+  <div class="row" style="margin-top:14px;flex-wrap:wrap">
+    ${button("Câu trước", { action: "ielts-prev", symbol: "arrow_back", attr: idx === 0 ? "disabled" : "" })}
+    ${button("Câu sau", { action: "ielts-next", symbol: "arrow_forward", attr: idx >= total - 1 ? "disabled" : "" })}
+    ${button(`Nộp bài`, { action: "submit-ielts", symbol: "check", style: "primary" })}
+  </div>`;
+}
+
+/** Reading test screen: passage/questions pane toggle preserved, one question at a time. */
+function ieltsReadingTestHtml(s) {
+  const t = s.test;
+  const parts = Array.isArray(t.parts) ? t.parts : [];
+  return header(t.title, `READING · ${ieltsTimeLimitMin(s)} phút`, back("ielts")) + `<div class="stack">
+    <div class="reading-tools actions" aria-label="Phần hiển thị trên điện thoại">
+      ${button("Bài đọc", { action: "reading-pane", attr: `data-pane="passage" aria-controls="reading-passage" aria-pressed="${state.readPane === "passage"}"`, style: state.readPane === "passage" ? "primary" : "" })}
+      ${button("Câu hỏi", { action: "reading-pane", attr: `data-pane="questions" aria-controls="reading-questions" aria-pressed="${state.readPane === "questions"}"`, style: state.readPane === "questions" ? "primary" : "" })}
+    </div>
+    <div class="grid split reading-grid" data-pane="${state.readPane}">
+      <section class="pane reading-passage prose" id="reading-passage">
+        <div class="pane-head"><h2 lang="en">${h(t.title)}</h2></div>
+        ${t.passage_text ? `<div lang="en" style="white-space:pre-wrap">${h(t.passage_text)}</div>` : ""}
+        ${parts
+          .map((pt, pi) => `<div class="stack compact" style="margin-top:${pi ? "16px" : "0"}">
+            ${pt.passage_title || pt.title ? `<h3>${h(pt.passage_title || pt.title)}</h3>` : ""}
+            ${pt.passage || pt.passage_text ? `<div lang="en" style="white-space:pre-wrap">${h(pt.passage || pt.passage_text)}</div>` : ""}
+          </div>`)
+          .join("")}
+      </section>
+      <section class="pane reading-questions" id="reading-questions">
+        <div class="pane-head"><h2>Câu hỏi</h2>${badge(s.questions.length + " câu")}</div>
+        ${ieltsProgressHtml(s)}
+        ${ieltsQuestionHtml(s)}
+      </section>
+    </div>
+  </div>`;
+}
+
+/** Listening test screen: play button preserved (1 listen), timer keeps running during playback. */
+function ieltsListeningTestHtml(s) {
+  const t = s.test;
+  const parts = Array.isArray(t.parts) ? t.parts : [];
+  const transcript = parts.map((pt) => pt.transcript || "").filter(Boolean).join("\n\n");
+  return header(t.title, `LISTENING · ${ieltsTimeLimitMin(s)} phút`, back("ielts")) + `<div class="grid split">
+    <section class="pane">
+      <div class="pane-head"><h2 lang="en">${h(t.title)}</h2>${tile("headphones", "mint")}</div>
+      <div class="audio-box">
+        ${button(s.played ? "Đã phát" : "Phát đoạn nghe", { action: "play-db-listening", symbol: "volume_up", style: "primary", attr: s.played ? "disabled" : "" })}
+        <span class="muted small">1 lượt nghe</span>
+      </div>
+      ${transcript ? `<details><summary>Transcript luyện tập</summary><p class="prose" lang="en" style="white-space:pre-wrap">${h(transcript)}</p></details>` : ""}
+    </section>
+    <section class="pane reading-questions" id="listening-questions">
+      <div class="pane-head"><h2>Câu hỏi</h2>${badge(s.questions.length + " câu")}</div>
+      ${ieltsProgressHtml(s)}
+      ${ieltsQuestionHtml(s)}
+    </section>
+  </div>`;
+}
+
+/** Results screen: score, band estimate, accuracy, time used, per-question review, restart. */
+function ieltsResultsHtml(s) {
+  const r = s.result;
+  const t = s.test;
+  if (!r) return empty("Chưa có kết quả.");
+  const pct = r.total ? Math.round((r.score / r.total) * 100) : 0;
+  const stats = [
+    [`${r.score}/${r.total}`, "Điểm", "check_circle", "mint"],
+    [`${pct}%`, "Độ chính xác", "percent", ""],
+    [fmtClock(r.timeUsedSec), "Thời gian làm", "schedule", "warm"],
+    [r.band.toFixed(1), "Band ước tính", "emoji_events", ""],
+  ];
+  return header(t.title, `Kết quả · IELTS ${ieltsSkillLabel(s.kind)}`, back("ielts")) + `<div class="stack">
+    <section class="pane result-card stack compact">
+      <div class="pane-head" style="justify-content:center"><h2>Kết quả bài làm</h2>${badge(`Band ước tính ${r.band.toFixed(1)}`, "mint")}</div>
+      ${r.auto ? `<p class="muted small" role="status">Hết giờ — bài đã được nộp tự động.</p>` : ""}
+      <div class="grid cols-4" style="margin:14px 0">${stats.map(([n, label, ic, color]) => `<div class="pane stat">${tile(ic, color)}<div><p>${label}</p><strong>${n}</strong></div></div>`).join("")}</div>
+      <div class="actions" style="justify-content:center">
+        ${button("Làm lại", { action: "restart-ielts", symbol: "replay", style: "primary" })}
+        ${button("Về trang IELTS", { to: "ielts", style: "quiet" })}
+      </div>
+    </section>
+    <section class="pane">
+      <div class="pane-head"><h2>Xem lại từng câu</h2>${badge(r.total + " câu")}</div>
+      <ul class="list">${r.review
+        .map(
+          (rv) => `<li class="list-item">
+            <div><span class="list-label" lang="en">${rv.n}. ${h(rv.q)}</span>
+            <span class="list-meta">Bạn chọn: <b lang="en">${rv.given ? h(rv.given) : "—"}</b> · Đáp án: <b lang="en">${h(rv.answer)}</b></span></div>
+            ${rv.ok ? badge("Đúng", "mint") : badge("Sai", "pending")}
+          </li>`
+        )
+        .join("")}</ul>
+    </section>
+  </div>`;
+}
+
+async function renderIeltsExam(skill) {
+  if (!(await checkDbStatus())) return header(`IELTS ${ieltsSkillLabel(skill)}`, "CSDL đang offline.", back("ielts")) + empty("Hãy kết nối PostgreSQL.");
+  if (!state.ieltsSession || state.ieltsSession.kind !== skill || state.ieltsSession.test.skill !== skill) {
+    const tests = await invoke("ielts_tests_cmd", { skill }).catch(() => []);
+    const t = Array.isArray(tests) && tests.length ? tests[0] : null;
+    if (!t) {
+      return header(`IELTS ${ieltsSkillLabel(skill)}`, "Chưa có đề nào trong CSDL.", back("ielts")) +
+        empty("Hãy quay lại IELTS và nhấn 'Tạo đề mới ở band này'.");
+    }
+    state.ieltsSession = newIeltsSession(t, skill);
+  }
+  const s = state.ieltsSession;
+  if (s.phase === "guide") return ieltsGuideHtml(s);
+  if (s.phase === "results") return ieltsResultsHtml(s);
+  return s.kind === "reading" ? ieltsReadingTestHtml(s) : ieltsListeningTestHtml(s);
+}
+
+async function ielts() {
+  if (!(await checkDbStatus())) return header("IELTS", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [dbTests, ieltsCfg] = await Promise.all([
+    invoke("ielts_tests_cmd", { skill: null }),
+    invoke("get_ielts_config_cmd").catch(() => ({ band_target: 7.0 })),
+  ]);
+  const tests = dbTests || [];
+  const readingCount = tests.filter((t) => t.skill === "reading").length;
+  const listeningCount = tests.filter((t) => t.skill === "listening").length;
+  const bandTarget = Number(ieltsCfg?.band_target ?? 7.0);
+  const bands = [];
+  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
+
+  return header("IELTS", "Chọn kỹ năng để luyện đề IELTS Academic Reading & Listening.") + `
+    <section class="pane stack compact" style="margin-bottom:16px">
+      <div class="pane-head"><h2>Band mục tiêu</h2>${badge("Band " + bandTarget.toFixed(1))}</div>
+      <div class="row">
+        <label class="field-label"><span>Band IELTS</span><select class="field" id="ielts-band">${bands.map((b) => `<option value="${b}" ${b === bandTarget ? "selected" : ""}>${b.toFixed(1)}</option>`).join("")}</select></label>
+        <label class="field-label"><span>Kỹ năng</span><select class="field" id="ielts-skill"><option value="reading">Reading</option><option value="listening">Listening</option></select></label>
+        ${button("Tạo đề mới ở band này", { action: "gen-ielts", symbol: "auto_awesome", style: "primary" })}
+      </div>
+      <p class="muted small" id="ielts-gen-msg" role="status"></p>
+    </section>
+    <div class="grid cols-2" style="margin-bottom:16px">
+      <article class="pane item-card">
+        ${tile("book_2", "")}${badge(`${readingCount} đề · Band ${bandTarget.toFixed(1)}`)}
+        <h2>Reading</h2>
+        <p class="muted">Đọc bài đọc học thuật và trả lời các dạng câu hỏi IELTS Reading.</p>
+        ${button("Mở đề Reading", { to: "reading", symbol: "arrow_forward", style: "primary" })}
+      </article>
+      <article class="pane item-card">
+        ${tile("headphones", "mint")}${badge(`${listeningCount} đề · Band ${bandTarget.toFixed(1)}`)}
+        <h2>Listening</h2>
+        <p class="muted">Nghe đoạn hội thoại/bài giảng (1 lượt) và trả lời câu hỏi.</p>
+        ${button("Mở đề Listening", { to: "listening", symbol: "arrow_forward", style: "primary" })}
+      </article>
+    </div>
+    <section class="pane"><div class="pane-head"><h2>Đề trong CSDL</h2>${badge(tests.length + " đề")}</div>
+      <ul class="list">${tests.map((t) => `<li class="list-item"><div><span class="list-label">${h(t.title)}</span>
+        <span class="list-meta">${h(t.skill)} · ${t.duration_min} phút ${t.band_target ? `· Band ${Number(t.band_target).toFixed(1)}` : ""}</span></div>
+        ${button("Mở đề", { action: "open-db-test", attr: `data-id="${t.id}"` })}</li>`).join("") || "<li class='muted'>Chưa có đề nào.</li>"}</ul>
+    </section>`;
 }
 
 // --- 6. AI Chat + Voice + Missions ---
-let mediaStream = null;
-let audioCtx = null;
-let pcmChunks = [];
-let isRecording = false;
+async function chat() {
+  if (!(await checkDbStatus())) return header("Hội thoại AI", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const cfg = await invoke("get_settings_cmd").catch(() => ({}));
+  state.chatMode = cfg.chat_mode === "ollama" ? "ollama" : "mistral";
 
-async function loadChat() {
-  if (!(await checkDbStatus())) return;
-  const settings = await invoke("get_settings_cmd").catch(() => ({}));
-  const savedMode = settings.chat_mode || "mistral";
-
-  el("chat").innerHTML = `
-    <div class="card row">
-      <label>AI mode:
-        <select id="chat-mode">
-          <option value="mistral" ${savedMode === "mistral" ? "selected" : ""}>Mistral API (priority)</option>
-          <option value="ollama" ${savedMode === "ollama" ? "selected" : ""}>Local (Ollama)</option>
-          <option value="stub" ${savedMode === "stub" ? "selected" : ""}>Stub (offline test)</option>
-        </select>
-      </label>
-      <label>Difficulty:
-        <select id="chat-diff">
-          <option value="easy">Easy (1 mission)</option>
-          <option value="medium">Medium (3 missions)</option>
-          <option value="hard">Hard (5 missions)</option>
-        </select>
-      </label>
-      <label><input type="checkbox" id="chat-tts" /> Speak replies</label>
-      <button class="primary" id="chat-start">Start session</button>
-      <button class="danger" id="chat-end">End session</button>
-    </div>
-    <div class="split">
-      <div class="card">
-        <div id="chat-log"></div>
-        <div class="row" style="margin:0">
-          <input id="chat-input" style="flex:1" placeholder="Type or press 🎤 Mic… (say 'kết thúc' / 'end session' / 'stop' to exit)" />
-          <button id="chat-mic">🎤 Mic</button>
-          <button class="primary" id="chat-send">Send</button>
-        </div>
-      </div>
-      <div class="card">
-        <h3 style="margin-top:0">Session Missions</h3>
-        <div id="chat-suggest-end" class="banner" style="display:none; margin-bottom:10px"></div>
-        <ul class="clean" id="chat-missions"><li class="muted">Start a session to receive missions.</li></ul>
-      </div>
-    </div>`;
-
-  const sel = el("chat").querySelector("#chat-mode");
-  await invoke("set_chat_mode", { mode: sel.value }).catch(() => {});
-  sel.addEventListener("change", () => invoke("set_chat_mode", { mode: sel.value }));
-
-  el("chat").querySelector("#chat-start").addEventListener("click", async () => {
-    const diff = el("chat").querySelector("#chat-diff").value;
-    const [conv, missions] = await invoke("chat_start_session", { mode: "text", difficulty: diff, topic: null });
-    currentConv = conv.id;
-    activeStreamEl = null;
-    el("chat").querySelector("#chat-log").innerHTML = "";
-    renderMissions(missions);
-    const intro = missions.map((m) => `${m.seq}. ${m.title}${m.description ? ` — ${m.description}` : ""}`).join("\n");
-    appendMsg("assistant", intro);
-  });
-
-  el("chat").querySelector("#chat-send").addEventListener("click", () => sendChatDb());
-  el("chat").querySelector("#chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChatDb(); });
-  el("chat").querySelector("#chat-mic").addEventListener("click", toggleMic);
-  el("chat").querySelector("#chat-end").addEventListener("click", async () => {
-    if (!currentConv) return;
-    await invoke("chat_end_session", { conversationId: currentConv, reason: "manual" });
-    appendMsg("assistant", "⏹ Session ended. Transcript & AI review saved in Reports.");
-    currentConv = null;
-  });
-}
-
-function renderMissions(missions) {
-  const ul = el("chat")?.querySelector("#chat-missions");
-  if (!ul) return;
-  ul.innerHTML = missions
-    .map(
-      (m) => `<li>
-        <div>
-          <b>${m.seq}. ${esc(m.title)}</b>
-          ${m.description ? `<div class="muted">${esc(m.description)}</div>` : ""}
-          <span class="badge ${esc(m.status)}">${esc(m.status)}</span>
-        </div>
-        <div class="row" style="margin:0">
-          <button class="small success" data-mid="${m.id}" data-st="achieved">✓</button>
-          <button class="small" data-mid="${m.id}" data-st="skipped">Skip</button>
-        </div>
-      </li>`
-    )
-    .join("");
-  ul.querySelectorAll("button[data-mid]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      const res = await invoke("chat_update_mission_cmd", {
-        conversationId: currentConv,
-        missionId: Number(b.dataset.mid),
-        status: b.dataset.st,
-      });
-      renderMissions(res.missions);
-      const banner = el("chat").querySelector("#chat-suggest-end");
-      if (res.all_done) {
-        banner.style.display = "flex";
-        banner.innerHTML = `<span>All missions complete! End session & generate review?</span>
-          <button class="primary small" id="confirm-end-all">End & Review</button>`;
-        banner.querySelector("#confirm-end-all").addEventListener("click", async () => {
-          await invoke("chat_end_session", { conversationId: currentConv, reason: "all_missions_done" });
-          appendMsg("assistant", "✅ All missions completed! Review saved in Reports.");
-          banner.style.display = "none";
-          currentConv = null;
-        });
-      }
-    })
-  );
-}
-
-function appendMsg(role, text) {
-  const log = el("chat")?.querySelector("#chat-log");
-  if (!log) return null;
-  const div = document.createElement("div");
-  div.className = `msg ${role}`;
-  div.textContent = text;
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
-  return div;
-}
-
-// DB-backed chat send (Tauri invoke). Renamed from sendChat so the Lazy Learn
-// demo sendChat (ported below) can keep the reference name; all invoke() logic preserved.
-async function sendChatDb(overrideText = null) {
-  const input = el("chat")?.querySelector("#chat-input");
-  const text = (overrideText ?? input?.value ?? "").trim();
-  if (!text) return;
-  if (!currentConv) {
-    const diff = el("chat")?.querySelector("#chat-diff")?.value || "easy";
-    const [conv, missions] = await invoke("chat_start_session", { mode: "text", difficulty: diff, topic: null });
-    currentConv = conv.id;
-    renderMissions(missions);
-  }
-  if (!overrideText && input) input.value = "";
-  appendMsg("user", text);
-  activeStreamEl = appendMsg("assistant", "");
-  try {
-    const reply = await invoke("chat_send", { conversationId: currentConv, text });
-    if (reply === "__ENDED_BY_VOICE_COMMAND__") {
-      if (activeStreamEl) activeStreamEl.textContent = "⏹ Session ended by voice command (transcript + review saved).";
-      currentConv = null;
-    } else {
-      if (activeStreamEl) activeStreamEl.textContent = reply;
-      if (el("chat")?.querySelector("#chat-tts")?.checked) {
-        playTts(reply);
-      }
+  if (state.currentConv) {
+    try {
+      const [msgs, missions] = await Promise.all([
+        invoke("chat_history", { conversationId: state.currentConv }),
+        invoke("chat_missions", { conversationId: state.currentConv }),
+      ]);
+      state.chatLogs = (msgs || []).map((m) => [m.role, m.content]);
+      state.chatMissions = missions || [];
+    } catch {
+      /* ignore transient */
     }
+  }
+
+  const diffLabels = { easy: "Dễ", medium: "Trung bình", hard: "Khó" };
+  return header("Hội thoại AI", "Thực hành hội thoại tiếng Anh theo nhiệm vụ với AI.", badge(state.currentConv ? `Phiên #${state.currentConv}` : "Sẵn sàng")) + `<div class="grid split">
+    <section class="pane">
+      <div class="pane-head"><h2>Cuộc hội thoại</h2>${state.currentConv ? badge("Đang luyện", "mint") : ""}</div>
+      <div class="chat-log" id="chat-log" role="log" aria-label="Tin nhắn">
+        ${state.chatLogs.map(([role, text]) => `<div class="message ${h(role)}" lang="en">${h(text)}</div>`).join("") || `<div class="message assistant">Chọn độ khó rồi nhấn <b>Bắt đầu luyện</b> để nhận nhiệm vụ.</div>`}
+      </div>
+      ${state.currentConv ? `<form id="chat-form" class="composer">
+        <label class="field-label"><span>Câu trả lời</span><input id="chat-input" class="field" name="message" required maxlength="800" autocomplete="off" placeholder="Nhập câu tiếng Anh hoặc nhấn Mic… (nói 'kết thúc' / 'end session' / 'stop' để dừng)"></label>
+        ${iconButton("mic", "Nhập bằng giọng nói", "dictate", `id="chat-mic-btn" aria-pressed="${state.isRecording}"`)}
+        <button class="btn primary icon-only" type="submit" aria-label="Gửi" title="Gửi">${icon("send")}</button>
+      </form>` : `<p class="muted">Chọn độ khó rồi bắt đầu phiên để trò chuyện.</p>`}
+    </section>
+    <aside class="stack">
+      <section class="pane stack compact">
+        <h2>${state.currentConv ? "Phiên đang chạy" : "Bắt đầu phiên"}</h2>
+        ${state.currentConv
+          ? `<p class="muted">${h(diffLabels[state.chatDifficulty] || state.chatDifficulty)} · ${state.chatMode === "ollama" ? "Ollama Local" : "Mistral API"}</p>
+             <label class="row"><input type="checkbox" id="chat-tts-toggle" ${state.chatSpeakReplies ? "checked" : ""} /> Đọc câu trả lời AI (TTS)</label>
+             <div>${button(state.chatBusy ? "Đang tạo báo cáo…" : "Kết thúc phiên", { action: "end-chat", style: "danger", attr: state.chatBusy ? "disabled" : "" })}</div>`
+          : `<label class="field-label"><span>Độ khó</span><select id="chat-difficulty" class="field">
+              <option value="easy" ${state.chatDifficulty === "easy" ? "selected" : ""}>Dễ (1 nhiệm vụ)</option>
+              <option value="medium" ${state.chatDifficulty === "medium" ? "selected" : ""}>Trung bình (3 nhiệm vụ)</option>
+              <option value="hard" ${state.chatDifficulty === "hard" ? "selected" : ""}>Khó (5 nhiệm vụ)</option>
+            </select></label>
+            <label class="field-label"><span>AI Provider</span><select id="chat-mode-select" class="field">
+              <option value="mistral" ${state.chatMode === "mistral" ? "selected" : ""}>Mistral API</option>
+              <option value="ollama" ${state.chatMode === "ollama" ? "selected" : ""}>Ollama Local</option>
+            </select></label>
+            <div>${button(state.chatBusy ? "Đang khởi tạo…" : "Bắt đầu luyện", { action: "start-chat", style: "primary", symbol: "mic", attr: state.chatBusy ? "disabled" : "" })}</div>`}
+      </section>
+      <section class="pane">
+        <div class="pane-head"><h2>Nhiệm vụ</h2></div>
+        ${state.chatAllDone ? `<div class="banner info" style="margin-bottom:10px"><span>Đã hoàn thành mọi nhiệm vụ!</span><button class="btn primary small" type="button" data-action="end-chat-all-done">Kết thúc & Lưu</button></div>` : ""}
+        <ul class="list" id="chat-missions">
+          ${state.chatMissions.map((m) => `<li class="list-item">
+            <div><span class="list-label">${m.seq}. ${h(m.title)}</span>${m.description ? `<span class="list-meta">${h(m.description)}</span>` : ""}</div>
+            <button type="button" class="badge ${m.status === "achieved" ? "mint" : m.status === "skipped" ? "skipped" : ""}" data-action="mission-status" data-id="${m.id}" data-status="${m.status === "achieved" ? "pending" : "achieved"}" title="Nhấn để đánh dấu hoàn thành">${m.status === "achieved" ? "Đã luyện" : m.status === "skipped" ? "Bỏ qua" : "Chờ luyện"}</button>
+          </li>`).join("") || empty("Bắt đầu phiên để xem nhiệm vụ.")}
+        </ul>
+      </section>
+    </aside>
+  </div>`;
+}
+
+async function startChat(topicHint = null) {
+  if (state.chatBusy) return;
+  state.chatBusy = true;
+  await render();
+  try {
+    const [conv, missions] = await invoke("chat_start_session", {
+      mode: "text",
+      difficulty: state.chatDifficulty,
+      topic: topicHint,
+    });
+    state.currentConv = conv.id;
+    state.chatMissions = missions || [];
+    state.chatAllDone = false;
+    const msgs = await invoke("chat_history", { conversationId: conv.id });
+    state.chatLogs = (msgs || []).map((m) => [m.role, m.content]);
   } catch (e) {
-    if (activeStreamEl) activeStreamEl.textContent = "Error: " + e;
+    toast("Không khởi tạo được phiên chat: " + e);
   } finally {
-    activeStreamEl = null;
+    state.chatBusy = false;
+  }
+  await render();
+  $("#chat-input")?.focus();
+}
+
+async function sendChat(message) {
+  if (!state.currentConv) {
+    await startChat();
+    if (!state.currentConv) return;
+  }
+  const convId = state.currentConv;
+  state.chatLogs.push(["user", message]);
+  const log = $("#chat-log");
+  if (log) {
+    const uDiv = document.createElement("div");
+    uDiv.className = "message user";
+    uDiv.textContent = message;
+    log.appendChild(uDiv);
+
+    const aDiv = document.createElement("div");
+    aDiv.className = "message assistant";
+    log.appendChild(aDiv);
+    state.activeStreamEl = aDiv;
+    log.scrollTop = log.scrollHeight;
+  }
+
+  try {
+    const reply = await invoke("chat_send", { conversationId: convId, text: message });
+    if (reply === "__ENDED_BY_VOICE_COMMAND__") {
+      if (state.activeStreamEl) state.activeStreamEl.textContent = "⏹ Đã kết thúc phiên bằng lệnh giọng nói (đã lưu báo cáo).";
+      state.chatLogs.push(["assistant", "⏹ Đã kết thúc phiên bằng lệnh giọng nói."]);
+      state.currentConv = null;
+      state.activeStreamEl = null;
+      return;
+    }
+    if (state.activeStreamEl) state.activeStreamEl.textContent = reply;
+    state.chatLogs.push(["assistant", reply]);
+    if (state.chatSpeakReplies) void speak(reply);
+  } catch (e) {
+    if (state.activeStreamEl) state.activeStreamEl.textContent = "Lỗi: " + e;
+    toast("Lỗi chat: " + e);
+  } finally {
+    state.activeStreamEl = null;
+  }
+}
+
+async function endChat(reason = "manual") {
+  if (!state.currentConv || state.chatBusy) return;
+  const convId = state.currentConv;
+  state.chatBusy = true;
+  await render();
+  try {
+    await invoke("chat_end_session", { conversationId: convId, reason });
+    state.currentConv = null;
+    state.chatMissions = [];
+    state.chatLogs = [];
+    state.chatAllDone = false;
+    const reviews = await invoke("reviews_cmd");
+    state.dbReviews = reviews || [];
+    state.activeReport = state.dbReviews.find((r) => r.conversation_id === convId) || state.dbReviews[0] || null;
+    state.chatBusy = false;
+    go("report");
+  } catch (e) {
+    state.chatBusy = false;
+    toast("Không kết thúc được phiên: " + e);
+    void render();
   }
 }
 
 async function toggleMic() {
-  const btn = el("chat")?.querySelector("#chat-mic");
-  if (!isRecording) {
+  const btn = $("#chat-mic-btn");
+  if (!state.isRecording) {
     try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioCtx = new AudioContext({ sampleRate: 16000 });
-      const src = audioCtx.createMediaStreamSource(mediaStream);
-      const proc = audioCtx.createScriptProcessor(4096, 1, 1);
-      pcmChunks = [];
-      proc.onaudioprocess = (e) => pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      state.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.audioCtx = new AudioContext({ sampleRate: 16000 });
+      const src = state.audioCtx.createMediaStreamSource(state.mediaStream);
+      const proc = state.audioCtx.createScriptProcessor(4096, 1, 1);
+      state.pcmChunks = [];
+      proc.onaudioprocess = (e) => state.pcmChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
       src.connect(proc);
-      proc.connect(audioCtx.destination);
-      isRecording = true;
-      btn.textContent = "⏹ Stop Mic";
-      btn.classList.add("danger");
+      proc.connect(state.audioCtx.destination);
+      state.isRecording = true;
+      if (btn) btn.setAttribute("aria-pressed", "true");
+      toast("Đang ghi âm… Nhấn Mic lần nữa để dừng.");
     } catch (e) {
-      appendMsg("assistant", "Microphone unavailable: " + e);
+      toast("Không mở được micro: " + e);
     }
   } else {
-    isRecording = false;
-    btn.textContent = "🎤 Mic";
-    btn.classList.remove("danger");
-    mediaStream?.getTracks().forEach((t) => t.stop());
-    const wav = encodeWav16k(pcmChunks, audioCtx?.sampleRate || 16000);
-    await audioCtx?.close();
+    state.isRecording = false;
+    if (btn) btn.setAttribute("aria-pressed", "false");
+    state.mediaStream?.getTracks().forEach((t) => t.stop());
+    const wav = encodeWav16k(state.pcmChunks, state.audioCtx?.sampleRate || 16000);
+    await state.audioCtx?.close();
     try {
       const text = await invoke("voice_transcribe_wav_cmd", { wavBytes: Array.from(wav) });
-      if (text && text.trim()) await sendChatDb(text.trim());
+      if (text && text.trim()) await sendChat(text.trim());
+      else toast("Không nhận diện được giọng nói.");
     } catch (e) {
-      appendMsg("assistant", "STT error: " + e);
+      toast("Lỗi STT: " + e);
     }
   }
 }
@@ -694,993 +1447,808 @@ function encodeWav16k(chunks, sampleRate) {
   return new Uint8Array(buf);
 }
 
-async function playTts(text) {
-  try {
-    const bytes = await invoke("voice_tts_wav_cmd", { text });
-    const blob = new Blob([new Uint8Array(bytes)], { type: "audio/wav" });
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    await audio.play();
-  } catch {
-    speakText(text);
-  }
-}
-
-function speakText(text) {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = "en-US";
-  window.speechSynthesis.speak(u);
-}
-
 // --- 7. Reports ---
-async function loadReports() {
-  if (!(await checkDbStatus())) return;
-  const reviews = await invoke("reviews_cmd");
-  el("reports").innerHTML = `
-    <div class="split">
-      <div class="card">
-        <h3>Session Reviews</h3>
-        <ul class="clean">
-          ${reviews.map((r) => `<li><div><b>Session #${r.conversation_id}</b> <span class="badge">${esc(r.difficulty ?? "free")}</span><div class="muted">${esc((r.summary ?? "").slice(0, 90))}</div></div><button class="primary small" data-rid="${r.id}">View</button></li>`).join("") || "<li class='muted'>No ended sessions yet.</li>"}
-        </ul>
-      </div>
-      <div class="card" id="report-detail"><p class="muted">Select a session review to inspect transcript & export.</p></div>
-    </div>`;
-
-  el("reports").querySelectorAll("button[data-rid]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const r = reviews.find((x) => x.id === Number(b.dataset.rid));
-      if (r) showReportDetail(r);
-    });
-  });
+async function reports() {
+  if (!(await checkDbStatus())) return header("Báo cáo", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const rows = await invoke("reviews_cmd");
+  state.dbReviews = rows || [];
+  return header("Báo cáo", "Xem lại các phiên hội thoại và phần nhận xét.") + `<section class="pane">
+    <div class="pane-head"><h2>Lịch sử phiên</h2>${badge(state.dbReviews.length + " phiên")}</div>
+    <ul class="list">${state.dbReviews.map((r, i) => `<li class="list-item">
+      <div><span class="list-label">Session #${r.conversation_id}</span> <span class="list-meta">${h(r.difficulty ?? "free")} · ${h((r.summary ?? "").slice(0, 70))}</span></div>
+      ${button("Xem chi tiết", { action: "open-db-report", attr: `data-index="${i}"` })}
+    </li>`).join("") || empty("Chưa có phiên nào kết thúc.")}</ul></section>`;
 }
 
-async function showReportDetail(r) {
-  const detail = el("reports").querySelector("#report-detail");
+async function report() {
+  const r = state.activeReport;
+  if (!r) return header("Chi tiết phiên", "Chưa chọn báo cáo.", back("reports")) + empty("Hãy chọn một báo cáo từ danh sách.");
   const msgs = await invoke("chat_history", { conversationId: r.conversation_id }).catch(() => []);
   const newVocab = Array.isArray(r.new_vocabulary) ? r.new_vocabulary : [];
+  const missionsObj = r.missions_result && typeof r.missions_result === "object" ? Object.entries(r.missions_result) : [];
 
-  detail.innerHTML = `
-    <div class="row no-print" style="justify-content:space-between">
-      <h3 style="margin:0">Session #${r.conversation_id} (${esc(r.difficulty ?? "free")})</h3>
-      <div class="row" style="margin:0">
-        <button class="small" id="rep-md">Export .md</button>
-        <button class="small" id="rep-pdf">Print / PDF</button>
-      </div>
-    </div>
-    <p><b>Summary:</b> ${esc(r.summary ?? "—")}</p>
-    <p><b>Strengths:</b> ${esc(r.strengths ?? "—")}</p>
-    <p><b>Weaknesses:</b> ${esc(r.weaknesses ?? "—")}</p>
-    <p><b>Suggested next:</b> ${esc(r.suggested_next ?? "—")}</p>
-    <div><b>New vocabulary:</b>
-      <div class="chips">${newVocab.map((w) => `<span class="chip">${esc(w)} <button class="small" data-save="${esc(w)}">+</button></span>`).join("") || "<span class='muted'>None</span>"}</div>
-    </div>
-    <h4 style="margin-top:14px">Transcript</h4>
-    <div style="max-height:240px; overflow-y:auto">${msgs.map((m) => `<p><b>${esc(m.role)}:</b> ${esc(m.content)}</p>`).join("")}</div>`;
-
-  detail.querySelectorAll("button[data-save]").forEach((b) =>
-    b.addEventListener("click", async () => {
-      await invoke("add_vocab_cmd", { v: { headword: b.dataset.save, source: "exercise", topic_ids: [] } });
-      b.textContent = "✔";
-    })
-  );
-
-  detail.querySelector("#rep-pdf").addEventListener("click", () => window.print());
-  detail.querySelector("#rep-md").addEventListener("click", () => {
-    const md = `# Session #${r.conversation_id} Review\n\n- Difficulty: ${r.difficulty ?? "free"}\n- Provider: ${r.provider}/${r.model}\n\n## Summary\n${r.summary ?? ""}\n\n## Strengths\n${r.strengths ?? ""}\n\n## Weaknesses\n${r.weaknesses ?? ""}\n\n## Transcript\n` +
-      msgs.map((m) => `- **${m.role}**: ${m.content}`).join("\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
-    a.download = `session-${r.conversation_id}-review.md`;
-    a.click();
-  });
+  return header(`Session #${r.conversation_id}`, `${r.difficulty ?? "free"} · ${r.provider ?? ""}/${r.model ?? ""}`, `${button("Xuất .md", { action: "export-report-md" })} ${button("In / PDF", { action: "print-report" })} ${back("reports")}`) + `<div class="grid split">
+    <section class="pane stack"><h2>Bản chép lời</h2><div class="chat-log">
+      ${msgs.map((m) => `<div class="message ${h(m.role)}"><small class="muted">${m.role === "user" ? "Bạn" : "AI"}</small><p lang="en">${h(m.content)}</p></div>`).join("") || empty("Không có tin nhắn.")}
+    </div></section>
+    <section class="pane stack">
+      <h2>Nhận xét phiên</h2>
+      <p>${h(r.summary ?? "—")}</p>
+      ${r.strengths ? `<h3>Điểm tốt</h3><p>${h(r.strengths)}</p>` : ""}
+      ${r.weaknesses ? `<h3>Điểm cần cải thiện</h3><p>${h(r.weaknesses)}</p>` : ""}
+      <h3>Đã luyện</h3>
+      ${missionsObj.length ? `<ul class="list">${missionsObj.map(([k, v]) => `<li class="list-item"><span>Nhiệm vụ ${h(k)}</span>${v === "achieved" ? icon("check") : badge(String(v))}</li>`).join("")}</ul>` : empty("Không có dữ liệu nhiệm vụ.")}
+      <h3>Từ vựng mới</h3>
+      <div class="chips">${newVocab.map((w) => `<span class="chip">${h(w)} <button class="btn small" type="button" data-action="save-review-vocab" data-word="${h(w)}">+</button></span>`).join("") || `<span class="muted">Không có.</span>`}</div>
+      <h3>Gợi ý cho lần sau</h3><p>${h(r.suggested_next ?? "—")}</p>
+    </section>
+  </div>`;
 }
 
 // --- 8. Settings ---
-async function loadSettings() {
-  if (!(await checkDbStatus())) return;
-  const s = await invoke("get_settings_cmd");
-  el("settings").innerHTML = `
-    <div class="card">
-      <h3>Application Settings</h3>
-      <div class="row"><label style="width:180px">AI Mode</label>
-        <select id="st-mode">
-          <option value="mistral" ${s.chat_mode === "mistral" ? "selected" : ""}>Mistral API (priority)</option>
-          <option value="ollama" ${s.chat_mode === "ollama" ? "selected" : ""}>Local (Ollama)</option>
-          <option value="stub" ${s.chat_mode === "stub" ? "selected" : ""}>Stub</option>
-        </select>
-      </div>
-      <div class="row"><label style="width:180px">Mistral Model</label><input id="st-mistral-model" value="${esc(s.mistral_model ?? "mistral-small-latest")}" style="flex:1" /></div>
-      <div class="row"><label style="width:180px">Ollama URL</label><input id="st-ollama-url" value="${esc(s.ollama_base_url ?? "http://127.0.0.1:11434")}" style="flex:1" /></div>
-      <div class="row"><label style="width:180px">Ollama Model</label><input id="st-ollama-model" value="${esc(s.ollama_model ?? "llama3.2")}" style="flex:1" /></div>
-      <div class="row"><label style="width:180px">LibreTranslate URL</label><input id="st-libre-url" value="${esc(s.libretranslate_url ?? "http://127.0.0.1:5000")}" style="flex:1" /></div>
-      <div class="row"><label style="width:180px">Popup Hotkey</label><input id="st-hotkey" value="${esc(s.popup_hotkey ?? "ctrl+shift+d")}" /></div>
-      <div class="row"><label><input type="checkbox" id="st-startup" ${s.run_at_startup ? "checked" : ""} /> Run at Windows startup</label></div>
-      <button class="primary" id="st-save">Save Settings</button>
-      <span id="st-msg" class="muted"></span>
-    </div>`;
+async function settings() {
+  if (!(await checkDbStatus())) return header("Cài đặt", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [s, exCfg, ieltsCfg] = await Promise.all([
+    invoke("get_settings_cmd"),
+    invoke("get_exercise_config_cmd"),
+    invoke("get_ielts_config_cmd"),
+  ]);
+  state.settingsCache = s || {};
+  const provider = s.chat_mode === "ollama" ? "ollama" : "mistral";
+  const mistralModel = s.mistral_model ?? "mistral-small-latest";
+  const ollamaModel = s.ollama_model ?? "llama3.2";
+  const activeModel = provider === "ollama" ? ollamaModel : mistralModel;
+  const ollamaUrl = s.ollama_base_url ?? "http://127.0.0.1:11434";
+  const libreUrl = s.libretranslate_url ?? "http://127.0.0.1:5000";
+  const hotkey = s.popup_hotkey ?? "ctrl+shift+d";
+  const runStartup = Boolean(s.run_at_startup);
 
-  el("settings").querySelector("#st-save").addEventListener("click", async () => {
-    const payload = {
-      chat_mode: el("settings").querySelector("#st-mode").value,
-      mistral_model: el("settings").querySelector("#st-mistral-model").value.trim(),
-      ollama_base_url: el("settings").querySelector("#st-ollama-url").value.trim(),
-      ollama_model: el("settings").querySelector("#st-ollama-model").value.trim(),
-      libretranslate_url: el("settings").querySelector("#st-libre-url").value.trim(),
-      popup_hotkey: el("settings").querySelector("#st-hotkey").value.trim(),
-      run_at_startup: el("settings").querySelector("#st-startup").checked,
-    };
-    await invoke("save_settings_cmd", { settings: payload });
-    el("settings").querySelector("#st-msg").textContent = "✔ Settings saved.";
-  });
+  const bands = [];
+  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
+  const bandTarget = Number(ieltsCfg?.band_target ?? exCfg.band_target ?? 7.0);
+
+  const options = Object.entries(themes)
+    .map(([key, [name, ...colors]]) => `<button type="button" class="theme-card" data-action="theme" data-theme="${key}" aria-pressed="${state.theme === key}">
+      <span class="swatches" aria-hidden="true">${colors.map((c) => `<i style="--tone:${c}"></i>`).join("")}</span><span>${name}</span></button>`)
+    .join("");
+
+  return header("Cài đặt", "Tuỳ chỉnh giao diện và cấu hình trên thiết bị.") + `
+    <div class="grid cols-2 stack-at-tablet">
+      <section class="pane stack">
+        <h2>Giao diện</h2>
+        <div class="theme-options" aria-label="Theme">${options}</div>
+        <p class="muted small">Lựa chọn được lưu trong thiết bị này.</p>
+      </section>
+      <section class="pane stack">
+        <h2>AI và phím tắt</h2>
+        <form id="settings-form" class="stack compact">
+          <label class="field-label"><span>Nhà cung cấp</span><select name="chat_mode" id="settings-provider" class="field">
+            <option value="mistral" ${provider === "mistral" ? "selected" : ""}>Mistral API</option>
+            <option value="ollama" ${provider === "ollama" ? "selected" : ""}>Ollama Local</option>
+          </select></label>
+          <label class="field-label"><span>Model</span><input name="model" id="settings-model" class="field" required maxlength="120" value="${h(activeModel)}" /></label>
+          <label class="field-label"><span>Phím tắt popup Windows</span><input name="popup_hotkey" class="field" required maxlength="60" value="${h(hotkey)}" /></label>
+          <details>
+            <summary class="small muted">Tuỳ chọn nâng cao (URL & Khởi động)</summary>
+            <div class="stack compact" style="margin-top:10px">
+              <label class="field-label"><span>Ollama URL</span><input name="ollama_base_url" class="field" value="${h(ollamaUrl)}" /></label>
+              <label class="field-label"><span>LibreTranslate URL</span><input name="libretranslate_url" class="field" value="${h(libreUrl)}" /></label>
+              <label class="row"><input type="checkbox" name="run_at_startup" ${runStartup ? "checked" : ""} /> Khởi động cùng Windows</label>
+            </div>
+          </details>
+          <div><button type="submit" class="btn primary">Lưu cấu hình</button></div>
+        </form>
+      </section>
+    </div>
+    <section class="pane stack" style="margin-top:16px"><h2>Tự động tạo bài tập</h2>
+      <form id="exercise-config-form" class="stack compact">
+        <label class="field-label"><span>Khoảng cách giữa các đợt (giờ, ${exCfg.min.interval_hours}-${exCfg.max.interval_hours})</span>
+          <input class="field" type="number" name="interval_hours" min="${exCfg.min.interval_hours}" max="${exCfg.max.interval_hours}" step="1" value="${exCfg.interval_hours}" required /></label>
+        <label class="field-label"><span>Số bài mỗi đợt (${exCfg.min.batch_size}-${exCfg.max.batch_size})</span>
+          <input class="field" type="number" name="batch_size" min="${exCfg.min.batch_size}" max="${exCfg.max.batch_size}" step="1" value="${exCfg.batch_size}" required /></label>
+        <label class="field-label"><span>Cấp bài tập</span>
+          <select class="field" name="level">${[1, 2, 3].map((l) => `<option value="${l}" ${exCfg.level === l ? "selected" : ""}>Cấp ${l}</option>`).join("")}</select>
+          <span class="muted small">Cấp càng cao càng nhiều từ vựng</span></label>
+        <label class="field-label"><span>Band IELTS mục tiêu</span>
+          <select class="field" name="band_target">${bands.map((b) => `<option value="${b}" ${b === bandTarget ? "selected" : ""}>${b.toFixed(1)}</option>`).join("")}</select></label>
+        <div><button type="submit" class="btn primary">Lưu cấu hình bài tập</button></div>
+        <p class="muted small" id="exercise-config-msg" role="status"></p>
+      </form>
+    </section>`;
 }
 
-const loaders = {
-  dashboard: loadDashboard,
-  vocab: loadVocab,
-  mindmap: loadMindmap,
-  exercises: loadExercises,
-  ielts: loadIelts,
-  chat: loadChat,
-  reports: loadReports,
-  settings: loadSettings,
+// --- 9. Translate Route ---
+function translate() {
+  const t = state.translation;
+  return header("Dịch nhanh", "Tra cứu WordNet EN–EN (155k+ từ) và dịch EN ↔ VI.") + `<section class="popup-preview" aria-label="Cửa sổ dịch nhanh">
+    <div class="popup-title">${icon("translate")} Dịch đoạn đã chọn</div>
+    <div class="popup-body">
+      <form id="translate-form" class="stack compact">
+        <label class="field-label"><span>Cụm từ tiếng Anh</span><textarea class="field" required maxlength="600" name="source" lang="en">${h(t.input)}</textarea></label>
+        <label class="field-label"><span>Chế độ</span><select class="field" name="language">
+          <option value="vi" ${t.language === "vi" ? "selected" : ""}>Anh → Việt</option>
+          <option value="en" ${t.language === "en" ? "selected" : ""}>Anh → Anh</option>
+        </select></label>
+        <div><button type="submit" class="btn primary">Dịch</button></div>
+      </form>
+      <div class="translation-result" id="translation-result" role="status">${h(t.result || "Nhấn Dịch để xem nghĩa và giải thích.")}</div>
+      <div class="actions" id="translation-actions" ${t.result ? "" : "hidden"}>
+        ${button("Lưu từ", { action: "save-translation", symbol: "book_2", style: "primary" })}
+        ${button("Phát âm", { action: "speak-db", symbol: "volume_up", attr: `id="translate-speak-btn" data-text="${h(t.input)}"` })}
+        ${button("Sao chép", { action: "copy-translation", symbol: "content_copy" })}
+      </div>
+    </div></section>`;
+}
+
+// --- Router & Shell ---
+const views = {
+  overview,
+  vocabulary,
+  mindmap,
+  practice,
+  exercise,
+  ielts,
+  reading: () => renderIeltsExam("reading"),
+  listening: () => renderIeltsExam("listening"),
+  chat,
+  reports,
+  report,
+  settings,
+  translate,
 };
 
-// Register global Tauri event listeners ONCE at module startup (prevents listener leaks).
+const main = $("#main");
+const menu = $("#menu");
+
+async function render(focusHeading = false) {
+  if (!main) return;
+  const requested = location.hash.slice(1);
+  state.route = Object.hasOwn(views, requested) ? requested : "overview";
+  // Leaving the exercise view stops the session countdown.
+  if (state.route !== "exercise") clearSessionTimer();
+  const [name, , parent] = routes[state.route];
+  document.title = `${name} · Translation App`;
+  main.innerHTML = await views[state.route]();
+  if (state.route === "chat" && state.currentConv) {
+    const log = $("#chat-log");
+    if (log) log.scrollTop = log.scrollHeight;
+  }
+  $$(".nav-link[data-route]").forEach((link) => {
+    const active = link.dataset.route === (parent || state.route);
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+  if (focusHeading) {
+    window.scrollTo(0, 0);
+    $("#page-title")?.focus({ preventScroll: true });
+  }
+}
+
+function go(route) {
+  if (location.hash === "#" + route) void render(true);
+  else location.hash = route;
+}
+
+function applyTheme(theme) {
+  if (!Object.hasOwn(themes, theme)) theme = "galaxy";
+  state.theme = theme;
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", themes[theme][1]);
+  writeStorage("theme", theme);
+  $$('[data-action="theme"]').forEach((el) => el.setAttribute("aria-pressed", el.dataset.theme === theme));
+}
+
+function navLink(route, shortLabel) {
+  const [label, ic] = routes[route];
+  return `<a class="nav-link" data-route="${route}" href="#${route}" aria-label="${h(label)}" title="${h(label)}">${icon(ic)}<span>${h(shortLabel || label)}</span></a>`;
+}
+
+function initShell() {
+  if (!$("#nav")) return;
+  $("#nav").innerHTML = [
+    ["Không gian học", ["overview", "vocabulary", "mindmap", "practice", "ielts"]],
+    ["Hội thoại", ["chat", "reports"]],
+  ]
+    .map(([title, keys]) => `<div class="nav-group"><div class="nav-caption">${title}</div>${keys.map((k) => navLink(k)).join("")}</div>`)
+    .join("");
+  $(".sidebar-footer").innerHTML = navLink("settings");
+  $("#mobile-nav").innerHTML =
+    navLink("overview", "Tổng quan") +
+    navLink("vocabulary", "Từ vựng") +
+    navLink("practice", "Bài tập") +
+    navLink("chat", "Hội thoại") +
+    `<button class="nav-link" type="button" data-action="menu" aria-haspopup="dialog">${icon("more_horiz")}<span>Thêm</span></button>`;
+  $("#search-trigger").innerHTML = icon("search") + '<span class="search-label">Tìm màn hình</span><kbd class="kbd">Ctrl K</kbd>';
+  $("#translate-trigger").innerHTML = icon("translate") + "<span>Dịch nhanh</span>";
+  $("#close-menu").innerHTML = icon("close");
+  $("#search-results").innerHTML = Object.keys(routes).filter((key) => !routes[key][2]).map((k) => navLink(k)).join("");
+}
+
+function showMenu() {
+  if (!menu) return;
+  const field = $("#global-search");
+  field.value = "";
+  filterMenu("");
+  menu.showModal();
+  field.focus();
+}
+
+function filterMenu(value) {
+  const q = value.trim().toLocaleLowerCase("vi");
+  const links = $$("#search-results a");
+  for (const link of links) {
+    link.hidden = !link.getAttribute("aria-label").toLocaleLowerCase("vi").includes(q);
+  }
+  const emptyEl = $("#search-empty");
+  if (emptyEl) emptyEl.hidden = links.some((link) => !link.hidden);
+}
+
+// --- Event Listeners ---
+window.addEventListener("hashchange", () => void render(true));
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (menu && !menu.open) showMenu();
+  }
+});
+
+document.addEventListener("click", async (event) => {
+  const inMenu = event.target.closest("#search-results a");
+  if (inMenu && menu) menu.close();
+  const control = event.target.closest("[data-action]");
+  if (!control || control.disabled) return;
+  const info = control.dataset;
+
+  switch (info.action) {
+    case "menu":
+      showMenu();
+      break;
+    case "close-menu":
+      menu?.close();
+      break;
+    case "speak-db":
+      void speak(info.text || "");
+      break;
+    case "toggle-add-vocab":
+      state.showAddVocab = !state.showAddVocab;
+      {
+        const form = $("#add-vocab-form");
+        if (form) form.hidden = !state.showAddVocab;
+      }
+      break;
+    case "star-vocab": {
+      const id = Number(info.id);
+      const idx = state.starredIds.indexOf(id);
+      if (idx === -1) state.starredIds.push(id);
+      else state.starredIds.splice(idx, 1);
+      writeStorage("starred_ids", state.starredIds);
+      void refreshVocabResults();
+      break;
+    }
+    case "delete-vocab": {
+      if (!confirm(`Xóa từ "${info.word}" khỏi danh sách?`)) break;
+      await invoke("delete_vocab_cmd", { vocabId: Number(info.id) });
+      void refreshVocabResults();
+      toast("Đã xóa từ.");
+      break;
+    }
+    case "toggle-topic-forms":
+      state.showTopicForms = !state.showTopicForms;
+      {
+        const forms = $("#topic-forms");
+        if (forms) forms.hidden = !state.showTopicForms;
+      }
+      break;
+    case "pick-topic": {
+      const tid = Number(info.id);
+      state.selectedTopicId = tid;
+      $$(".topic[data-action='pick-topic']").forEach((btn) =>
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.id) === tid))
+      );
+      const detail = $("#topic-detail");
+      if (detail) detail.innerHTML = await buildTopicDetailHtml(tid);
+      break;
+    }
+    case "topic-words":
+      state.vocabTopicId = Number(info.id);
+      state.query = "";
+      go("vocabulary");
+      break;
+    case "delete-topic": {
+      if (!confirm(`Xóa chủ đề "${info.name}" (${info.count} từ liên kết)?`)) break;
+      await invoke("delete_topic_cmd", { id: Number(info.id) });
+      state.selectedTopicId = null;
+      void render();
+      break;
+    }
+    case "filter-level":
+      state.exerciseLevelFilter = Number(info.level) || 0;
+      void render();
+      break;
+    case "gen-exercises-now":
+      toast("Đang tạo đợt bài tập bằng AI…");
+      try {
+        await invoke("gen_exercises_now_cmd");
+        toast("Đã tạo xong đợt bài tập mới!");
+        void render();
+      } catch (e) {
+        toast("Không tạo được bài tập: " + e);
+      }
+      break;
+    case "open-db-exercise": {
+      const exs = await invoke("exercises_cmd", { topicId: null });
+      clearSessionTimer();
+      state.session = null;
+      state.activeExercise = exs.find((x) => x.id === Number(info.id)) || null;
+      go("exercise");
+      break;
+    }
+    case "open-exercise":
+      openExerciseSession(Number(info.idx));
+      break;
+    case "start-session": {
+      const s = state.session;
+      if (!s || s.phase !== "guide") break;
+      s.phase = "question";
+      s.currentQ = 0;
+      s.answers = [];
+      s.hintsUsed = 0;
+      s.hintShown = false;
+      s.startedAt = Date.now();
+      startSessionTimer();
+      await render();
+      if (exercises[s.exIdx]?.questions[s.currentQ]?.type !== "choice") $("#session-answer-input")?.focus();
+      break;
+    }
+    case "submit-answer":
+      await submitSessionAnswer(false);
+      break;
+    case "next-question":
+      await nextSessionQuestion();
+      break;
+    case "use-hint":
+      useSessionHint();
+      break;
+    case "restart-session":
+      restartExerciseSession();
+      break;
+    case "back-to-practice":
+      backToPractice();
+      break;
+    case "start-chat-from-exercise":
+      go("chat");
+      void startChat(info.scenario || null);
+      break;
+    case "open-db-test": {
+      const tests = await invoke("ielts_tests_cmd", { skill: null });
+      const t = tests.find((x) => x.id === Number(info.id));
+      if (!t) break;
+      state.ieltsSession = newIeltsSession(t, t.skill === "listening" ? "listening" : "reading");
+      go(t.skill === "listening" ? "listening" : "reading");
+      break;
+    }
+    case "start-ielts":
+      beginIeltsTest();
+      break;
+    case "ielts-goto": {
+      const s = state.ieltsSession;
+      if (!s || s.phase !== "test") break;
+      s.currentQ = Math.max(0, Math.min(s.questions.length - 1, Number(info.q) || 0));
+      void render();
+      break;
+    }
+    case "ielts-next": {
+      const s = state.ieltsSession;
+      if (!s || s.phase !== "test") break;
+      s.currentQ = Math.min(s.questions.length - 1, s.currentQ + 1);
+      void render();
+      break;
+    }
+    case "ielts-prev": {
+      const s = state.ieltsSession;
+      if (!s || s.phase !== "test") break;
+      s.currentQ = Math.max(0, s.currentQ - 1);
+      void render();
+      break;
+    }
+    case "submit-ielts":
+      void submitIelts(false);
+      break;
+    case "restart-ielts": {
+      const s = state.ieltsSession;
+      if (!s) break;
+      state.ieltsSession = newIeltsSession(s.test, s.kind);
+      void render();
+      break;
+    }
+    case "reading-pane":
+      state.readPane = info.pane === "questions" ? "questions" : "passage";
+      {
+        const grid = $(".reading-grid");
+        if (grid) grid.dataset.pane = state.readPane;
+        $$('[data-action="reading-pane"]').forEach((btn) =>
+          btn.setAttribute("aria-pressed", String(btn.dataset.pane === state.readPane))
+        );
+      }
+      break;
+    case "play-db-listening": {
+      const s = state.ieltsSession;
+      if (!s || s.played) break;
+      s.played = true;
+      control.disabled = true;
+      const t = s.test;
+      if (t.audio_url) {
+        const audio = new Audio(t.audio_url);
+        void audio.play();
+      } else {
+        const script = (t.parts || []).map((pt) => pt.transcript || "").join(". ");
+        void speak(script);
+      }
+      void render();
+      break;
+    }
+    case "gen-ielts": {
+      const bandTarget = Number($("#ielts-band")?.value || 7.0);
+      const skill = $("#ielts-skill")?.value || "reading";
+      const msg = $("#ielts-gen-msg");
+      if (msg) msg.textContent = `Đang tạo đề ${skill} ở band ${bandTarget.toFixed(1)}…`;
+      try {
+        const t = await invoke("gen_ielts_test_cmd", { skill, bandTarget });
+        if (msg) msg.textContent = `Đã tạo đề mới: ${t.title}`;
+        void render();
+      } catch (e) {
+        if (msg) msg.textContent = "Không tạo được đề: " + e;
+      }
+      break;
+    }
+    case "start-chat":
+      void startChat();
+      break;
+    case "end-chat":
+      void endChat("manual");
+      break;
+    case "end-chat-all-done":
+      void endChat("all_missions_done");
+      break;
+    case "dictate":
+      void toggleMic();
+      break;
+    case "mission-status": {
+      if (!state.currentConv) break;
+      const res = await invoke("chat_update_mission_cmd", {
+        conversationId: state.currentConv,
+        missionId: Number(info.id),
+        status: info.status,
+      });
+      state.chatMissions = res.missions || [];
+      state.chatAllDone = Boolean(res.all_done);
+      void render();
+      break;
+    }
+    case "open-db-report":
+      state.activeReport = state.dbReviews[Number(info.index)] || null;
+      go("report");
+      break;
+    case "save-review-vocab":
+      await invoke("add_vocab_cmd", { v: { headword: info.word, source: "exercise", topic_ids: [] } });
+      control.textContent = "✔";
+      toast(`Đã lưu "${info.word}".`);
+      break;
+    case "export-report-md": {
+      const r = state.activeReport;
+      if (!r) break;
+      const msgs = await invoke("chat_history", { conversationId: r.conversation_id }).catch(() => []);
+      const md = `# Session #${r.conversation_id} Review\n\n- Difficulty: ${r.difficulty ?? "free"}\n- Provider: ${r.provider}/${r.model}\n\n## Summary\n${r.summary ?? ""}\n\n## Strengths\n${r.strengths ?? ""}\n\n## Weaknesses\n${r.weaknesses ?? ""}\n\n## Transcript\n` +
+        msgs.map((m) => `- **${m.role}**: ${m.content}`).join("\n");
+      const url = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `session-${r.conversation_id}-review.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      break;
+    }
+    case "print-report":
+      window.print();
+      break;
+    case "theme":
+      applyTheme(info.theme);
+      break;
+    case "save-translation":
+      if (!state.translation.input) break;
+      await invoke("add_vocab_cmd", {
+        v: {
+          headword: state.translation.input,
+          definition_en: state.translation.enEn || null,
+          translation_vi: state.translation.enVi || null,
+          source: "manual",
+          topic_ids: [],
+        },
+      });
+      toast("Đã lưu vào Từ vựng trong CSDL.");
+      break;
+    case "copy-translation":
+      if (state.translation.result) {
+        await navigator.clipboard.writeText(state.translation.result);
+        toast("Đã sao chép kết quả.");
+      }
+      break;
+  }
+});
+
+document.addEventListener("input", (event) => {
+  const input = event.target;
+  if (input.id === "word-query") {
+    state.query = input.value;
+    void refreshVocabResults();
+  }
+  if (input.id === "global-search") filterMenu(input.value);
+});
+
+document.addEventListener("change", (event) => {
+  const input = event.target;
+  if (input.id === "word-topic") {
+    state.vocabTopicId = input.value ? Number(input.value) : null;
+    void refreshVocabResults();
+  }
+  if (input.id === "only-starred") {
+    state.onlyStarred = input.checked;
+    void refreshVocabResults();
+  }
+  if (input.id === "chat-difficulty") state.chatDifficulty = input.value;
+  if (input.id === "chat-mode-select") {
+    state.chatMode = input.value;
+    void invoke("set_chat_mode", { mode: input.value }).then(() => toast("Đã đổi AI provider."));
+  }
+  if (input.id === "chat-tts-toggle") state.chatSpeakReplies = input.checked;
+  if (input.id === "settings-provider") {
+    const modelInput = $("#settings-model");
+    if (modelInput) {
+      modelInput.value =
+        input.value === "ollama"
+          ? state.settingsCache.ollama_model ?? "llama3.2"
+          : state.settingsCache.mistral_model ?? "mistral-small-latest";
+    }
+  }
+  if (input.id === "ielts-band") {
+    void invoke("set_ielts_config_cmd", { bandTarget: Number(input.value) }).then(() => toast("Đã lưu band mục tiêu."));
+  }
+  // IELTS session: save an answer and refresh the progress label/dots in place (no full re-render, keeps input focus).
+  if (input.dataset.action === "ielts-answer") {
+    const s = state.ieltsSession;
+    if (s && s.phase === "test") {
+      s.answers[input.dataset.key] = input.value;
+      const answered = s.questions.filter((q) => String(s.answers[q.key] ?? "").trim() !== "").length;
+      const label = $("#ielts-answered-label");
+      if (label) label.textContent = `Đã trả lời ${answered}/${s.questions.length}`;
+      $$(".question-dots .dot").forEach((dot, i) => {
+        const has = String(s.answers[s.questions[i]?.key] ?? "").trim() !== "";
+        dot.classList.toggle("correct", has);
+        dot.setAttribute("aria-label", `Câu ${i + 1}${has ? " (đã trả lời)" : ""}`);
+      });
+    }
+  }
+});
+
+document.addEventListener("submit", async (event) => {
+  const form = event.target;
+  event.preventDefault();
+  const data = new FormData(form);
+
+  switch (form.id) {
+    case "add-vocab-form": {
+      const tid = data.get("topic_id");
+      await invoke("add_vocab_cmd", {
+        v: {
+          headword: String(data.get("headword")).trim(),
+          pos: String(data.get("pos") || "").trim() || null,
+          definition_en: String(data.get("definition_en") || "").trim() || null,
+          translation_vi: String(data.get("translation_vi") || "").trim() || null,
+          source: "manual",
+          topic_ids: tid ? [Number(tid)] : [],
+        },
+      });
+      form.reset();
+      toast("Đã thêm từ vào CSDL.");
+      void render();
+      break;
+    }
+    case "add-topic-form": {
+      const pid = data.get("parent_id");
+      await invoke("create_topic_cmd", {
+        name: String(data.get("name")).trim(),
+        parentId: pid ? Number(pid) : null,
+        icon: "📌",
+        color: "#4f8cff",
+      });
+      void render();
+      break;
+    }
+    case "add-link-form": {
+      const fromTopic = Number(data.get("from_topic"));
+      const toTopic = Number(data.get("to_topic"));
+      const relation = String(data.get("relation") || "related").trim();
+      if (fromTopic && toTopic && fromTopic !== toTopic) {
+        await invoke("create_topic_link_cmd", { fromTopic, toTopic, relation });
+        void render();
+      }
+      break;
+    }
+    case "db-exercise-form": {
+      const ex = state.activeExercise;
+      if (!ex) break;
+      const p = ex.payload || {};
+      const feedback = $("#exercise-feedback");
+      if (form.dataset.kind === "multi") {
+        const questions = p.questions || p.parts?.[0]?.questions || [];
+        let score = 0;
+        const given = [];
+        questions.forEach((q, idx) => {
+          const val = String(data.get(`q${idx}`) || "").trim();
+          given.push(val);
+          if (val.toLowerCase() === String(q.a ?? q.answer ?? "").trim().toLowerCase()) score++;
+        });
+        await invoke("record_attempt_cmd", {
+          exerciseId: ex.id,
+          score,
+          maxScore: Math.max(1, questions.length),
+          answers: { given },
+          durationSec: 15,
+        });
+        if (feedback) {
+          feedback.textContent = `Kết quả: ${score}/${questions.length}`;
+          feedback.classList.toggle("mint", score === questions.length);
+        }
+      } else {
+        const expected = String(p.answer ?? p.reference_vi ?? "").trim();
+        const given = String(data.get("answer") || "").trim();
+        const norm = (s) => s.toLowerCase().replace(/[.!?]+$/g, "").trim();
+        const ok = Boolean(expected) && norm(given) === norm(expected);
+        await invoke("record_attempt_cmd", {
+          exerciseId: ex.id,
+          score: ok ? 1 : 0,
+          maxScore: 1,
+          answers: { given },
+          durationSec: 10,
+        });
+        if (feedback) {
+          feedback.textContent = ok
+            ? "Chính xác!"
+            : ex.type === "translate_sentence"
+            ? `Bản dịch tham khảo: ${expected}`
+            : `Đáp án mẫu: ${expected}`;
+          feedback.classList.toggle("mint", ok);
+        }
+        if (expected) void recordAnswerForWord(expected, ok);
+      }
+      break;
+    }
+    case "chat-form": {
+      const message = String(data.get("message") || "").trim();
+      if (message) {
+        form.reset();
+        void sendChat(message);
+      }
+      break;
+    }
+    case "settings-form": {
+      // 1. Preserve existing provider models when updating active provider & hotkey.
+      const mode = String(data.get("chat_mode") || "mistral");
+      const modelVal = String(data.get("model") || "").trim();
+      const cached = state.settingsCache || {};
+      const payload = {
+        chat_mode: mode,
+        mistral_model: mode === "mistral" ? modelVal : cached.mistral_model ?? "mistral-small-latest",
+        ollama_model: mode === "ollama" ? modelVal : cached.ollama_model ?? "llama3.2",
+        ollama_base_url: String(data.get("ollama_base_url") || cached.ollama_base_url || "http://127.0.0.1:11434").trim(),
+        libretranslate_url: String(data.get("libretranslate_url") || cached.libretranslate_url || "http://127.0.0.1:5000").trim(),
+        popup_hotkey: String(data.get("popup_hotkey") || "ctrl+shift+d").trim(),
+        run_at_startup: Boolean(form.querySelector('[name="run_at_startup"]')?.checked),
+      };
+      try {
+        // 2. Persist settings, re-register hotkey, and refresh cached state.
+        await invoke("save_settings_cmd", { settings: payload });
+        state.settingsCache = { ...cached, ...payload };
+        toast("Đã lưu cấu hình vào CSDL.");
+      } catch (e) {
+        toast("Lỗi lưu cấu hình: " + e);
+      }
+      break;
+    }
+    case "exercise-config-form": {
+      // 1. Persist each exercise-engine setting key via set_exercise_config_cmd.
+      const keys = {
+        interval_hours: "exercise.interval_hours",
+        batch_size: "exercise.batch_size",
+        level: "exercise.level",
+        band_target: "ielts.band_target",
+      };
+      const msg = $("#exercise-config-msg");
+      const saves = Object.entries(keys).map(([name, key]) =>
+        invoke("set_exercise_config_cmd", { key, value: Number(data.get(name)) })
+          .then(() => null)
+          .catch((e) => `${key} (${typeof e === "string" ? e : "lỗi không xác định"})`)
+      );
+      // 2. Filter out successful (null) entries before formatting error text.
+      const errs = (await Promise.all(saves)).filter(Boolean);
+      if (msg) {
+        msg.textContent = errs.length
+          ? "Một số mục chưa lưu được: " + errs.join("; ")
+          : "Đã lưu cấu hình bài tập vào CSDL.";
+      }
+      if (!errs.length) toast("Đã lưu cấu hình bài tập.");
+      break;
+    }
+    case "translate-form": {
+      // 1. Update result box in-place so form inputs/focus remain intact.
+      const source = String(data.get("source") || "").trim();
+      const lang = String(data.get("language") || "vi");
+      const resEl = $("#translation-result");
+      const actEl = $("#translation-actions");
+      const speakBtn = $("#translate-speak-btn");
+      state.translation = { input: source, language: lang, result: "Đang dịch…", enEn: "", enVi: "" };
+      if (resEl) resEl.textContent = state.translation.result;
+      if (actEl) actEl.hidden = true;
+      if (speakBtn) speakBtn.dataset.text = source;
+      try {
+        // 2. Run WordNet EN-EN and/or EN->VI translation via Tauri IPC.
+        if (lang === "en") {
+          const r = await invoke("lookup_word", { word: source });
+          const txt = r?.result_text || "Không tìm thấy mục từ trong WordNet.";
+          state.translation = { input: source, language: lang, result: txt, enEn: txt, enVi: "" };
+        } else {
+          const [enRes, viRes] = await Promise.all([
+            invoke("lookup_word", { word: source }).catch(() => null),
+            invoke("translate_text", { text: source, from: "en", to: "vi" }),
+          ]);
+          const enEn = enRes?.result_text || "";
+          const enVi = viRes?.result_text || "";
+          state.translation = {
+            input: source,
+            language: lang,
+            result: enEn ? `${enVi}\n\n[WordNet]\n${enEn}` : enVi,
+            enEn,
+            enVi,
+          };
+        }
+        if (resEl) resEl.textContent = state.translation.result;
+        if (actEl) actEl.hidden = !state.translation.result;
+      } catch (e) {
+        state.translation.result = "Lỗi dịch: " + e;
+        if (resEl) resEl.textContent = state.translation.result;
+      }
+      break;
+    }
+  }
+});
+
+// --- Global Tauri Event Listeners (registered once) ---
 await listen("chat-token", (ev) => {
-  if (ev.payload.conversation_id === currentConv && activeStreamEl) {
-    activeStreamEl.textContent += ev.payload.delta;
-    const log = el("chat")?.querySelector("#chat-log");
+  if (ev.payload.conversation_id === state.currentConv && state.activeStreamEl) {
+    state.activeStreamEl.textContent += ev.payload.delta;
+    const log = $("#chat-log");
     if (log) log.scrollTop = log.scrollHeight;
   }
 });
 
 await listen("app-event", () => {
-  if (currentTab === "dashboard") loadDashboard();
+  if (state.route === "overview") void render();
 });
 
 await listen("explain-phrase", async (ev) => {
-  const phrase = ev.payload?.phrase;
+  const phrase = ev.payload?.phrase || (await invoke("take_explain_phrase_cmd").catch(() => null));
   if (!phrase) return;
-  switchTab("chat");
-  setTimeout(() => {
-    sendChatDb(`Please explain the meaning, usage, and examples of: "${phrase}"`);
-  }, 150);
-});
-
-// Legacy tab-based dashboard boot (only when the old #tabs shell exists).
-if (document.getElementById("tabs")) loadDashboard();
-
-// ============================================================================
-// Lazy Learn UI port (docs/plan/lazy-learn-reference.html) — view layer.
-// Renders into #main via a hash router; DB-backed invoke() calls from above
-// are merged into the demo templates where a view needs live data.
-// ============================================================================
-
-const state = {
-  route: 'overview', theme: readStorage('theme', 'galaxy'), saved: readStorage('saved', [0, 1, 2, 3, 4, 5]),
-  starred: readStorage('starred', [0]), settings: readStorage('settings', { provider: 'mistral', model: 'mistral-small-latest', hotkey: 'Ctrl+Shift+D' }),
-  reports: readStorage('reports', [sampleReport]), attempts: readStorage('attempts', []),
-  topic: topics[0], query: '', filter: '', onlyStarred: false, exercise: 0, exerciseResult: null, report: 0,
-  chat: null, difficulty: 'Dễ', quiz: { reading: {}, listening: {} }, readPane: 'passage',
-  translation: { input: 'would you like', language: 'vi', index: null },
-  dbReviews: null, dbReportIndex: null,
-  exerciseLevelFilter: 0, dbVocab: null, vocabProgressMap: null,
-};
-
-// --- DB-first helpers (exercise engine v2) ---
-// 1. Try the DB call first; only fall back to the demo producer when the DB
-//    is offline or the command is not implemented yet.
-async function dbOrDemo(dbPromise, demoFn) {
-  try { return await dbPromise; } catch { return demoFn(); }
-}
-
-// Remaining (incomplete) exercise count of one generated batch. Tolerates the
-// different field names the backend may return.
-function pendingRemaining(g) {
-  if (typeof g?.pending === 'number') return g.pending;
-  if (typeof g?.incomplete === 'number') return g.incomplete;
-  const total = Number(g?.total ?? g?.exercise_count ?? 0);
-  const done = Number(g?.done ?? g?.completed ?? g?.completed_count ?? 0);
-  return Math.max(0, total - done);
-}
-function generationTotal(g) {
-  return Number(g?.total ?? g?.exercise_count ?? pendingRemaining(g) ?? 0);
-}
-
-// Level badge (L1-L5) + points for a vocab row, merged from vocab_progress.
-function levelBadge(vocabId, progressMap) {
-  const p = progressMap?.get(vocabId) || {};
-  const level = p.level ?? 1;
-  const points = p.points ?? 0;
-  return `<span class="badge l${level}" data-level-vocab="${vocabId}" title="Cấp ${level} · ${points} điểm">L${level} · ${points}đ</span>`;
-}
-
-// DB vocab list with level badges (primary list in the vocabulary view).
-function dbWordList(rows, progressMap) {
-  if (!rows.length) return empty('Chưa có từ phù hợp.');
-  return `<ul class="list">${rows.map(v => `<li class="list-item word"><div><span class="list-label">${h(v.headword)}</span> ${levelBadge(v.id, progressMap)}
-      <span class="list-meta">${h(v.pos ?? '')} ${h(v.pronunciation ?? '')} · ${h(v.translation_vi ?? '')}</span>
-      <span class="list-meta">${h(v.definition_en ?? '')}</span></div>
-      <div class="row">${iconButton('volume_up', 'Phát âm ' + v.headword, 'speak-db', `data-text="${h(v.headword)}"`)}</div></li>`).join('')}</ul>`;
-}
-
-// 7. Record one answer for a vocab word and refresh its level badge in-place.
-async function recordAnswerForWord(wordText, correct) {
-  try {
-    const rows = await invoke("search_vocab_cmd", { q: wordText, topicId: null });
-    const row = rows.find(v => v.headword.toLowerCase() === wordText.toLowerCase()) || rows[0];
-    if (!row) return;
-    await invoke("record_answer_cmd", { vocabId: row.id, correct });
-    try {
-      const progress = await invoke("get_all_vocab_progress_cmd");
-      const p = (progress || []).find(x => (x.vocab_id ?? x.id) === row.id);
-      if (p) {
-        const badgeEl = document.querySelector(`[data-level-vocab="${row.id}"]`);
-        if (badgeEl) {
-          badgeEl.className = `badge l${p.level ?? 1}`;
-          badgeEl.textContent = `L${p.level ?? 1} · ${p.points ?? 0}đ`;
-          badgeEl.title = `Cấp ${p.level ?? 1} · ${p.points ?? 0} điểm`;
-        }
-      }
-    } catch { /* progress re-read unavailable */ }
-  } catch { /* DB offline or command not implemented yet */ }
-}
-
-function wordList(items, withActions = true) {
-  if (!items.length) return empty('Chưa có từ phù hợp.');
-  return `<ul class="list">${items.map(item => {
-    const i = wordIndex(item);
-    const starred = state.starred.includes(i);
-    return `<li class="list-item word"><div><span class="list-label">${h(item.word)}</span>
-      <span class="list-meta">${h(item.ipa)} · ${h(item.type)} · ${h(item.vi)}</span>
-      ${withActions ? `<span class="list-meta">${h(item.example)}</span>` : ''}</div>
-      <div class="row">${iconButton('volume_up', 'Phát âm ' + item.word, 'speak', `data-word="${i}"`)}
-      ${withActions ? iconButton('star', starred ? 'Bỏ đánh dấu' : 'Đánh dấu từ', 'star', `data-word="${i}" aria-pressed="${starred}"`) : ''}</div></li>`;
-  }).join('')}</ul>`;
-}
-
-function vocabularyItems() {
-  const q = state.query.trim().toLocaleLowerCase('vi');
-  return state.saved.map(i => dictionary[i]).filter(Boolean).filter(item =>
-    (!state.filter || item.topic === state.filter) && (!state.onlyStarred || state.starred.includes(wordIndex(item))) &&
-    (!q || (item.word + ' ' + item.vi).toLocaleLowerCase('vi').includes(q)));
-}
-
-async function overview() {
-  let db = null;
-  try { db = await invoke("dashboard_stats_cmd"); } catch { /* demo fallback */ }
-  // 1. DB-first "Từ mới lưu": latest vocab rows from the DB; demo only when DB offline.
-  const recentDb = await dbOrDemo(
-    invoke("search_vocab_cmd", { q: "", topicId: null }).then(rows => (rows || []).slice(-3).reverse()),
-    () => null
-  );
-  const progressMap = new Map(
-    (await dbOrDemo(invoke("get_all_vocab_progress_cmd"), () => []) || [])
-      .map(p => [p.vocab_id ?? p.id, p])
-  );
-  // 6. Pending alert banner when earlier generated batches still have incomplete exercises.
-  const pendingGens = await dbOrDemo(invoke("get_pending_generations_cmd"), () => []);
-  const incompleteCount = (pendingGens || []).reduce((a, g) => a + pendingRemaining(g), 0);
-  const pendingBanner = incompleteCount > 0
-    ? `<div class="banner" role="status" style="margin-bottom:14px"><span>Bạn có ${incompleteCount} bài tập chưa hoàn thành từ đợt trước</span>${button('Tiếp tục luyện', { to: 'practice', style: 'primary' })}</div>`
-    : '';
-  const minutes = [12, 20, 17, 27, 13, 24, 0];
-  const labels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-  const chart = `<div class="activity" role="img" aria-label="${minutes.map((x, i) => labels[i] + ' ' + x + ' phút').join(', ')}">
-    <div class="axis" aria-hidden="true"><span>30</span><span>20</span><span>10</span><span>0</span></div>
-    <div class="bars" aria-hidden="true">${minutes.map((n, i) => `<div class="bar ${i === 3 ? 'highlight' : ''}" style="--height:${Math.max(1, n / 30 * 100)}%" title="${labels[i]} · ${n} phút"></div>`).join('')}</div>
-    <div class="days" aria-hidden="true">${labels.map(x => `<span>${x}</span>`).join('')}</div></div>`;
-  const stats = [
-    [db ? db.vocab_count : state.saved.length, 'Từ đã lưu', 'book_2', ''],
-    [db ? `${db.exercises_done} / ${db.exercises_pending}` : state.attempts.length, 'Bài đã làm', 'edit_note', 'mint'],
-    [db ? Math.round(db.total_usage_sec / 60) + ' phút' : minutes.reduce((a, b) => a + b, 0) + ' phút', 'Thời gian học', 'bar_chart', 'warm'],
-  ];
-  return header('Tổng quan', 'Tiến độ học của bạn trong 7 ngày qua.') + pendingBanner + `<div class="stack">
-    <section class="hero" aria-labelledby="hero-title">${sky()}<div class="hero-copy">
-      ${badge('Gợi ý hôm nay')}<h2 class="hero-title" id="hero-title">Luyện nói theo tình huống</h2>
-      <p>Gọi món bằng tiếng Anh trong một quán cà phê.</p>
-      ${button('Bắt đầu luyện nói', { to: 'chat', symbol: 'mic', style: 'primary' })}
-    </div></section>
-    <div class="grid cols-3 dashboard-stats">${stats.map(([n, label, ic, color]) => `<div class="pane stat">${tile(ic, color)}<div><p>${label}</p><strong>${n}</strong></div></div>`).join('')}</div>
-    <div class="grid split stack-at-tablet">
-      <section class="pane"><div class="pane-head"><h2>Thời gian học</h2>${badge('7 ngày qua')}</div><p class="muted small">Số phút hoạt động mỗi ngày</p>${chart}</section>
-      <section class="pane"><div class="pane-head"><h2>Từ mới lưu</h2>${button('Xem tất cả', { to: 'vocabulary', style: 'quiet' })}</div>
-      ${recentDb && recentDb.length ? dbWordList(recentDb, progressMap) : wordList(state.saved.slice(-3).reverse().map(i => dictionary[i]).filter(Boolean), false)}</section>
-    </div></div>`;
-}
-
-async function vocabulary() {
-  // 1+4. DB is the primary list; the localStorage demo list is only a fallback
-  //    when the DB is offline. Level badges (L1-L5) + points come from vocab_progress.
-  const dbRows = await dbOrDemo(invoke("search_vocab_cmd", { q: "", topicId: null }), () => null);
-  const usingDb = Array.isArray(dbRows);
-  state.dbVocab = usingDb ? dbRows : null;
-  const progressRows = await dbOrDemo(invoke("get_all_vocab_progress_cmd"), () => []);
-  state.vocabProgressMap = new Map((progressRows || []).map(p => [p.vocab_id ?? p.id, p]));
-  const items = usingDb ? dbRows : vocabularyItems();
-  return header('Từ vựng', 'Tra cứu và ôn lại từ đã lưu.', button('Dịch nhanh', { to: 'translate', symbol: 'translate' })) + `<div class="stack">
-    <section class="pane stack compact">
-      <div class="filters">
-      <label class="field-label"><span>Tìm từ hoặc nghĩa</span><input class="field" id="word-query" type="search" value="${h(state.query)}" placeholder="Ví dụ: confident"></label>
-      ${usingDb ? '' : `<label class="field-label"><span>Chủ đề</span><select class="field" id="word-topic"><option value="">Tất cả chủ đề</option>${topics.map(x => `<option ${state.filter === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>`}
-      </div>${usingDb ? '' : `<label class="row"><input type="checkbox" id="only-starred" ${state.onlyStarred ? 'checked' : ''}> Chỉ hiện từ đánh dấu</label>`}
-    </section><section class="pane"><div class="pane-head"><h2>${usingDb ? 'Từ vựng trong CSDL' : 'Từ đã lưu (bản mẫu — CSDL đang offline)'}</h2><p id="word-count" class="small muted" role="status">${items.length} từ</p></div>
-      <div id="word-results">${usingDb ? dbWordList(dbRows, state.vocabProgressMap) : wordList(items)}</div></section></div>`;
-}
-
-function topicDetail() {
-  const words = state.saved.map(i => dictionary[i]).filter(item => item?.topic === state.topic);
-  return `<div class="pane-head"><h2>${h(state.topic)}</h2>${badge(words.length + ' từ')}</div>${wordList(words, false)}
-    <div class="actions" style="margin-top:14px">${button('Mở trong Từ vựng', { action: 'topic-words', symbol: 'arrow_forward' })}</div>`;
-}
-
-async function mindmap() {
-  let dbCount = null;
-  try { const [ts] = await invoke("topics_cmd"); dbCount = ts.length; } catch { /* demo fallback */ }
-  return header('Sơ đồ chủ đề', 'Chọn một chủ đề để xem các từ được liên kết.', dbCount != null ? badge(dbCount + ' chủ đề trong CSDL') : '') + `<div class="grid split">
-    <section class="pane"><h2>Chủ đề học</h2><div class="mindmap"><div class="core">Từ vựng của bạn</div>
-    ${topics.map(topic => `<button class="topic" type="button" data-action="pick-topic" data-topic="${h(topic)}" aria-pressed="${topic === state.topic}">
-      ${h(topic)}<span>${state.saved.filter(i => dictionary[i]?.topic === topic).length} từ</span></button>`).join('')}</div></section>
-    <section class="pane" id="topic-detail">${topicDetail()}</section></div>`;
-}
-
-async function practice() {
-  // 1. DB-first exercise list; demo cards only when the DB is offline.
-  const dbExs = await dbOrDemo(invoke("exercises_cmd", { topicId: null }), () => null);
-  const usingDb = Array.isArray(dbExs);
-  // 3. Pending generated batches from the exercise cronjob.
-  const pendingGens = await dbOrDemo(invoke("get_pending_generations_cmd"), () => []);
-  const levelFilter = state.exerciseLevelFilter || 0;
-  const filterBar = `<div class="row" role="group" aria-label="Lọc bài tập theo cấp" style="margin-bottom:14px">
-    ${[0, 1, 2, 3].map(l => button(l === 0 ? 'Tất cả' : 'Cấp ' + l, { action: 'filter-level', attr: `data-level="${l}" aria-pressed="${levelFilter === l}"`, style: levelFilter === l ? 'primary' : 'quiet' })).join('')}
-  </div>`;
-  const pendingSection = (pendingGens || []).length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Đợt bài tập đã tạo</h2>${badge(pendingGens.length + ' đợt', 'pending')}</div>
-    <ul class="list">${pendingGens.map(g => `<li class="list-item"><div><span class="list-label">Đợt bài tập #${g.id ?? g.batch ?? '?'}</span>
-      <span class="list-meta">còn ${pendingRemaining(g)}/${generationTotal(g)} chưa hoàn thành</span></div>
-      ${pendingRemaining(g) > 0 ? badge('Chưa xong', 'pending') : badge('Xong', 'mint')}</li>`).join('')}</ul></section>` : '';
-  const demoCards = usingDb ? '' : `<div class="grid cols-3">
-    ${exercises.map((item, i) => `<article class="pane item-card">
-      ${tile(i === 2 ? 'translate' : 'edit_note', i === 1 ? 'mint' : '')}
-      <div class="row">${badge(item.type)} ${badge('Cấp ' + (i + 1), 'l' + Math.min(3, i + 1))}<span class="small muted">${h(item.topic)}</span></div>
-      <h2>${h(item.title)}</h2><p class="small muted">${state.attempts.includes('exercise:' + i) ? 'Đã hoàn thành' : '1 câu · Khoảng 1 phút'}</p>
-      ${button('Làm bài', { action: 'open-exercise', symbol: 'arrow_forward', attr: `data-index="${i}"`, style: 'primary' })}
-    </article>`).join('')}</div>`;
-  const dbSection = usingDb && dbExs.length ? `<section class="pane"><div class="pane-head"><h2>Bài tập trong CSDL</h2>${badge(dbExs.length + ' bài')}</div>
-    <ul class="list">${dbExs.filter(e => !levelFilter || (e.level ?? 1) === levelFilter).map(e => `<li class="list-item"><div><span class="list-label">${h(e.title)}</span> ${badge('Cấp ' + (e.level ?? 1), 'l' + Math.min(3, Math.max(1, e.level ?? 1)))} <span class="list-meta">${h(e.type)}</span></div>
-      ${button('Làm bài', { action: 'open-db-exercise', attr: `data-id="${e.id}"` })}</li>`).join('') || `<li class='muted'>Không có bài nào ở cấp này.</li>`}</ul></section>` : '';
-  return header('Bài tập', 'Chọn bài luyện từ vựng, ngữ pháp hoặc dịch câu.') + filterBar + (usingDb ? dbSection : demoCards) + pendingSection;
-}
-
-function exercise() {
-  const item = exercises[state.exercise];
-  return header(item.title, item.type, back('practice')) + `<section class="pane stack prose">
-    <h2>Trả lời câu hỏi</h2><p lang="${state.exercise === 2 ? 'vi' : 'en'}">${h(item.prompt)}</p>
-    <form id="exercise-form" class="stack compact">
-      <label class="field-label"><span>Câu trả lời</span><input required class="field" name="answer" lang="en" placeholder="Nhập câu trả lời"></label>
-      <div><button type="submit" class="btn primary">Nộp bài</button></div>
-      <p id="exercise-feedback" role="status" class="result"></p>
-    </form></section>`;
-}
-
-async function ielts() {
-  let dbTests = [];
-  try { dbTests = await invoke("ielts_tests_cmd", { skill: null }); } catch { /* demo fallback */ }
-  // 5. Current IELTS band target from DB config (default 7.0, max 8.0).
-  const ieltsCfg = await dbOrDemo(invoke("get_ielts_config_cmd"), () => null);
-  const bandTarget = Number(ieltsCfg?.band_target ?? ieltsCfg?.["ielts.band_target"] ?? 7.0);
-  const bands = [];
-  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
-  const bandBar = `<section class="pane stack compact" style="margin-bottom:14px">
-    <div class="pane-head"><h2>Band mục tiêu</h2>${badge('Band ' + bandTarget.toFixed(1))}</div>
-    <div class="row">
-      <label class="field-label"><span>Band IELTS</span><select class="field" id="ielts-band">${bands.map(b => `<option value="${b}" ${b === bandTarget ? 'selected' : ''}>${b.toFixed(1)}</option>`).join('')}</select></label>
-      <label class="field-label"><span>Kỹ năng</span><select class="field" id="ielts-skill"><option value="reading">Reading</option><option value="listening">Listening</option></select></label>
-      ${button('Tạo đề mới ở band này', { action: 'gen-ielts', symbol: 'auto_awesome', style: 'primary' })}
-    </div>
-    <p class="muted small" id="ielts-gen-msg" role="status"></p>
-  </section>`;
-  const dbSection = dbTests.length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Đề trong CSDL</h2>${badge(dbTests.length + ' đề')}</div>
-    <ul class="list">${dbTests.map(t => `<li class="list-item"><div><span class="list-label">${h(t.title)}</span> <span class="list-meta">${h(t.skill)} · ${t.duration_min} phút</span></div>
-      ${button('Mở đề', { action: 'open-db-test', attr: `data-id="${t.id}"` })}</li>`).join('')}</ul></section>` : '';
-  return header('IELTS', 'Chọn kỹ năng để thử đề luyện IELTS Academic rút gọn.') + bandBar + `<div class="grid cols-2">
-    ${[['reading', 'Reading', 'book_2', 'Đọc một đoạn văn và chọn câu trả lời.'], ['listening', 'Listening', 'headphones', 'Nghe đoạn giới thiệu và trả lời câu hỏi.']].map(([key, label, ic, detail]) => `
-    <article class="pane item-card">${tile(ic, key === 'listening' ? 'mint' : '')}${badge('Đề mẫu · 3 câu')}
-      <h2>${label}</h2><p class="muted">${detail}</p>
-      ${button('Mở đề ' + label, { to: key, symbol: 'arrow_forward', style: 'primary' })}</article>`).join('')}</div>` + dbSection;
-}
-
-function testQuestions(kind) {
-  const trial = state.quiz[kind];
-  return `<section class="pane reading-questions" id="${kind}-questions"><div class="pane-head"><h2>Câu hỏi</h2>${badge(tests[kind].questions.length + ' câu')}</div>
-  <form id="test-form" data-kind="${kind}" class="stack compact">
-    ${tests[kind].questions.map(([prompt, options], i) => `<fieldset class="question" ${trial.score !== undefined ? 'disabled' : ''}>
-      <legend lang="en">${i + 1}. ${h(prompt)}</legend>
-      ${options.map((option, j) => `<label class="choice" lang="en"><input type="radio" name="q${i}" value="${j}" ${trial.answers?.[i] === j ? 'checked' : ''} required><span>${h(option)}</span></label>`).join('')}
-    </fieldset>`).join('')}
-    ${trial.score === undefined ? `<div><button type="submit" class="btn primary">Nộp bài</button></div>` :
-      `<div role="status"><strong class="mint">Kết quả: ${trial.score}/${tests[kind].questions.length}</strong>
-       <p class="small muted">${tests[kind].questions.map(([, options, key], i) => `Câu ${i + 1}: ${h(options[key])}`).join(' · ')}</p></div>
-       <div>${button('Làm lại', { action: 'retry-test', attr: `data-kind="${kind}"` })}</div>`}
-  </form></section>`;
-}
-
-function reading() {
-  return header('IELTS Reading', 'Đề luyện rút gọn · 3 câu hỏi', back('ielts')) + `<div class="stack">
-    <div class="reading-tools actions" aria-label="Phần hiển thị trên điện thoại">
-      ${button('Bài đọc', { action: 'reading-pane', attr: `data-pane="passage" aria-controls="reading-passage" aria-pressed="${state.readPane === 'passage'}"`, style: state.readPane === 'passage' ? 'primary' : '' })}
-      ${button('Câu hỏi', { action: 'reading-pane', attr: `data-pane="questions" aria-controls="reading-questions" aria-pressed="${state.readPane === 'questions'}"`, style: state.readPane === 'questions' ? 'primary' : '' })}
-    </div>
-    <div class="grid split reading-grid" data-pane="${state.readPane}">
-      <section class="pane reading-passage prose" id="reading-passage"><div class="pane-head"><h2 lang="en">${tests.reading.title}</h2></div>
-      <div lang="en">${passage.map(text => `<p>${h(text)}</p>`).join('')}</div></section>
-      ${testQuestions('reading')}
-    </div></div>`;
-}
-
-function listening() {
-  return header('IELTS Listening', 'Đề luyện rút gọn · 3 câu hỏi', back('ielts')) + `<div class="grid split">
-    <section class="pane"><div class="pane-head"><h2 lang="en">${tests.listening.title}</h2>${tile('headphones', 'mint')}</div>
-      <div class="audio-box">${button(state.quiz.listening.played ? 'Đã phát' : 'Phát đoạn nghe', { action: 'play-listening', symbol: 'volume_up', style: 'primary', attr: state.quiz.listening.played ? 'disabled' : '' })}
-       <span class="muted small">1 lượt nghe</span></div>
-      <details><summary>Transcript luyện tập</summary><p class="prose" lang="en">${h(listeningScript)}</p></details>
-    </section>${testQuestions('listening')}</div>`;
-}
-
-function chatLog() {
-  if (!state.chat) return `<div class="message" lang="en">${h(chatPrompts[0])}</div>`;
-  return state.chat.logs.map(([role, message]) => `<div class="message ${role}" lang="en">${h(message)}</div>`).join('');
-}
-function chatMissions() {
-  if (!state.chat) return empty('Bắt đầu phiên để xem nhiệm vụ.');
-  return `<ul class="list">${state.chat.missions.map((text, i) => `<li class="list-item"><div><span class="list-label">${h(text)}</span></div>
-    ${badge(i < state.chat.turn ? 'Đã luyện' : 'Chờ luyện', i < state.chat.turn ? 'mint' : '')}</li>`).join('')}</ul>`;
-}
-async function chat() {
-  let dbMsgs = [];
-  try { if (currentConv) dbMsgs = await invoke("chat_history", { conversationId: currentConv }); } catch { /* demo fallback */ }
-  const dbLog = dbMsgs.length ? dbMsgs.map(m => `<div class="message ${h(m.role)}" lang="en">${h(m.content)}</div>`).join('') : '';
-  return header('Hội thoại AI', 'Thực hành tình huống gọi món tại quán cà phê.', badge(currentConv ? 'Phiên CSDL #' + currentConv : 'Phiên mẫu')) + `<div class="grid split">
-    <section class="pane">
-      <div class="pane-head"><h2>Cuộc hội thoại</h2>${state.chat ? badge('Đang luyện', 'mint') : ''}</div>
-      <div class="chat-log" id="chat-log" role="log" aria-label="Tin nhắn">${chatLog()}${dbLog}</div>
-      ${state.chat ? `<form id="chat-form" class="composer">
-        <label class="field-label"><span>Câu trả lời</span><input id="chat-input" class="field" name="message" required maxlength="400" autocomplete="off" placeholder="I’d like a latte, please."></label>
-        ${iconButton('mic', 'Nhập bằng giọng nói', 'dictate')}
-        <button class="btn primary icon-only" type="submit" aria-label="Gửi" title="Gửi">${icon('send')}</button>
-      </form>` : `<p class="muted">Chọn độ khó rồi bắt đầu phiên để trả lời.</p>`}
-    </section>
-    <aside class="stack"><section class="pane stack compact"><h2>${state.chat ? 'Độ khó' : 'Bắt đầu phiên'}</h2>
-      ${state.chat ? `<p class="muted">${h(state.difficulty)} · Hội thoại mẫu</p>
-        <div>${button('Kết thúc phiên', { action: 'end-chat' })}</div>` :
-        `<label class="field-label"><span>Độ khó</span><select id="chat-difficulty" class="field">${['Dễ', 'Trung bình', 'Khó'].map(level => `<option ${state.difficulty === level ? 'selected' : ''}>${level}</option>`).join('')}</select></label>
-        <div>${button('Bắt đầu luyện', { action: 'start-chat', style: 'primary', symbol: 'mic' })}</div>`}</section>
-      <section class="pane"><div class="pane-head"><h2>Nhiệm vụ</h2></div><div id="chat-missions">${chatMissions()}</div></section>
-    </aside></div>`;
-}
-
-async function reports() {
-  // 1. DB-first: reviews come from reviews_cmd; localStorage demo only when DB offline.
-  const dbReviews = await dbOrDemo(invoke("reviews_cmd"), () => null);
-  const usingDb = Array.isArray(dbReviews);
-  state.dbReviews = usingDb ? dbReviews : null;
-  const listSection = usingDb
-    ? `<section class="pane"><div class="pane-head"><h2>Báo cáo trong CSDL</h2>${badge(dbReviews.length + ' phiên')}</div>
-    <ul class="list">${dbReviews.map((r, i) => `<li class="list-item"><div><span class="list-label">Session #${r.conversation_id}</span>
-      <span class="list-meta">${h(r.difficulty ?? 'free')} · ${h((r.summary ?? '').slice(0, 60))}</span></div>
-      ${button('Xem chi tiết', { action: 'open-db-report', attr: `data-index="${i}"` })}</li>`).join('') || `<li class='muted'>Chưa có phiên nào kết thúc.</li>`}</ul></section>`
-    : `<section class="pane"><div class="pane-head"><h2>Lịch sử phiên (bản mẫu — CSDL đang offline)</h2>${badge(state.reports.length + ' phiên')}</div>
-    <ul class="list">${state.reports.map((rep, i) => `<li class="list-item"><div><span class="list-label">${h(rep.title)}</span>
-      <span class="list-meta">${h(rep.date)} · ${h(rep.level)} · ${rep.logs.filter(([role]) => role === 'user').length} lượt trả lời</span></div>
-      ${button('Xem chi tiết', { action: 'open-report', attr: `data-index="${i}"` })}</li>`).join('')}</ul></section>`;
-  return header('Báo cáo', 'Xem lại các phiên hội thoại và phần nhận xét.') + listSection;
-}
-
-function reportView(current) {
-  return header(current.title, `${current.date} · ${current.level} · ${current.provider}`, back('reports')) + `<div class="grid split">
-    <section class="pane stack"><h2>Bản chép lời</h2><div class="chat-log">
-    ${current.logs.map(([role, text]) => `<div class="message ${role}"><small class="muted">${role === 'user' ? 'Bạn' : 'Lazy Learn'}</small><p lang="en">${h(text)}</p></div>`).join('')}
-    </div></section><section class="pane stack"><h2>Nhận xét phiên</h2><p>${h(current.summary)}</p>
-    ${current.strengths ? `<h3>Điểm tốt</h3><p>${h(current.strengths)}</p>` : ''}
-    ${current.weaknesses ? `<h3>Điểm cần cải thiện</h3><p>${h(current.weaknesses)}</p>` : ''}
-    <h3>Đã luyện</h3>${current.missions.length ? `<ul class="list">${current.missions.map(x => `<li class="list-item">${h(x)} ${icon('check')}</li>`).join('')}</ul>` : empty('Bạn chưa hoàn thành nhiệm vụ trong phiên này.')}
-    <h3>Gợi ý cho lần sau</h3><p>${h(current.advice)}</p></section></div>`;
-}
-
-async function report() {
-  if (state.dbReportIndex != null && Array.isArray(state.dbReviews) && state.dbReviews[state.dbReportIndex]) {
-    const r = state.dbReviews[state.dbReportIndex];
-    let msgs = [];
-    try { msgs = await invoke("chat_history", { conversationId: r.conversation_id }); } catch { msgs = []; }
-    return reportView({
-      title: `Session #${r.conversation_id}`, date: 'Từ CSDL', level: r.difficulty ?? 'free',
-      provider: `${r.provider ?? ''}/${r.model ?? ''}`, summary: r.summary ?? '—',
-      strengths: r.strengths ?? '', weaknesses: r.weaknesses ?? '', advice: r.suggested_next ?? '—',
-      missions: Array.isArray(r.missions) ? r.missions : [],
-      logs: msgs.map(m => [m.role, m.content]),
-    });
-  }
-  const current = state.reports[state.report] || sampleReport;
-  return reportView(current);
-}
-
-async function settings() {
-  let s = {};
-  try { s = await invoke("get_settings_cmd"); } catch { /* demo fallback */ }
-  const provider = s.chat_mode === 'ollama' ? 'ollama' : 'mistral';
-  const model = s.mistral_model ?? state.settings.model;
-  const hotkey = s.popup_hotkey ?? state.settings.hotkey;
-  // 2. Exercise engine config (interval / batch / level) + IELTS band target.
-  const exCfg = await dbOrDemo(invoke("get_exercise_config_cmd"), () => null);
-  const ieltsCfg = await dbOrDemo(invoke("get_ielts_config_cmd"), () => null);
-  const exVal = (key, dflt) => exCfg ? Number(exCfg[key] ?? exCfg['exercise.' + key] ?? dflt) : dflt;
-  const minInterval = exCfg?.min?.interval_hours ?? exVal('min_interval_hours', 1);
-  const maxInterval = exCfg?.max?.interval_hours ?? exVal('max_interval_hours', 24);
-  const intervalHours = Math.min(maxInterval, Math.max(minInterval, exVal('interval_hours', 4)));
-  const batchSize = Math.min(exCfg?.max?.batch_size ?? 20, Math.max(exCfg?.min?.batch_size ?? 3, exVal('batch_size', 5)));
-  const exLevel = Math.min(3, Math.max(1, exVal('level', 2)));
-  const bandTarget = Math.min(8.0, Number(ieltsCfg?.band_target ?? ieltsCfg?.['ielts.band_target'] ?? 7.0));
-  const bands = [];
-  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
-  const exerciseConfigSection = `<section class="pane stack" style="margin-top:14px"><h2>Tự động tạo bài tập</h2>
-    <form id="exercise-config-form" class="stack compact">
-     <label class="field-label"><span>Khoảng cách giữa các đợt (giờ, ${minInterval}-${maxInterval})</span><input class="field" type="number" name="interval_hours" min="${minInterval}" max="${maxInterval}" step="1" value="${intervalHours}" required></label>
-     <label class="field-label"><span>Số bài mỗi đợt (3-20)</span><input class="field" type="number" name="batch_size" min="3" max="20" step="1" value="${batchSize}" required></label>
-     <label class="field-label"><span>Cấp bài tập</span><select class="field" name="level">
-       ${[1, 2, 3].map(l => `<option value="${l}" ${exLevel === l ? 'selected' : ''}>Cấp ${l}</option>`).join('')}</select>
-       <span class="muted small">Cấp càng cao càng nhiều từ vựng</span></label>
-     <label class="field-label"><span>Band IELTS mục tiêu</span><select class="field" name="band_target">
-       ${bands.map(b => `<option value="${b}" ${b === bandTarget ? 'selected' : ''}>${b.toFixed(1)}</option>`).join('')}</select></label>
-     <div><button type="submit" class="btn primary">Lưu cấu hình bài tập</button></div>
-     <p class="muted small" id="exercise-config-msg" role="status"></p>
-    </form></section>`;
-  const options = Object.entries(themes).map(([key, [name, ...colors]]) => `<button type="button" class="theme-card" data-action="theme" data-theme="${key}" aria-pressed="${state.theme === key}">
-      <span class="swatches" aria-hidden="true">${colors.map(c => `<i style="--tone:${c}"></i>`).join('')}</span><span>${name}</span></button>`).join('');
-  return header('Cài đặt', 'Tuỳ chỉnh giao diện và cấu hình trên thiết bị.') + `<div class="grid cols-2 stack-at-tablet">
-    <section class="pane stack"><h2>Giao diện</h2><div class="theme-options" aria-label="Theme">${options}</div>
-    <p class="muted small">Lựa chọn được lưu trong trình duyệt này.</p></section>
-    <section class="pane stack"><h2>AI và phím tắt</h2><form id="settings-form" class="stack compact">
-     <label class="field-label"><span>Nhà cung cấp</span><select name="provider" class="field">
-       <option value="mistral" ${provider === 'mistral' ? 'selected' : ''}>Mistral API</option>
-       <option value="ollama" ${provider === 'ollama' ? 'selected' : ''}>Ollama Local</option></select></label>
-     <label class="field-label"><span>Model</span><input name="model" class="field" required maxlength="120" value="${h(model)}"></label>
-     <label class="field-label"><span>Phím tắt popup Windows</span><input name="hotkey" class="field" required maxlength="60" value="${h(hotkey)}"></label>
-     <div><button type="submit" class="btn primary">Lưu cấu hình</button></div>
-    </form><p class="muted small">Cấu hình được lưu vào cả bản mẫu và cơ sở dữ liệu ứng dụng.</p></section></div>` + exerciseConfigSection;
-}
-
-function translate() {
-  const t = state.translation;
-  return header('Dịch nhanh', 'Bản xem trước cửa sổ dịch trên Windows.') + `<section class="popup-preview" aria-label="Cửa sổ dịch nhanh">
-    <div class="popup-title">${icon('translate')} Dịch đoạn đã chọn</div>
-    <div class="popup-body"><form id="translate-form" class="stack compact">
-      <label class="field-label"><span>Cụm từ tiếng Anh</span><textarea class="field" required maxlength="350" name="source" lang="en">${h(t.input)}</textarea></label>
-      <label class="field-label"><span>Chế độ</span><select class="field" name="language"><option value="vi" ${t.language === 'vi' ? 'selected' : ''}>Anh → Việt</option><option value="en" ${t.language === 'en' ? 'selected' : ''}>Anh → Anh</option></select></label>
-      <div><button type="submit" class="btn primary">Dịch</button></div>
-    </form><div class="translation-result" id="translation-result" role="status"></div>
-    <div class="actions" id="translation-actions" hidden>
-      ${button('Lưu từ', { action: 'save-translation', symbol: 'book_2', style: 'primary' })}
-      ${button('Sao chép', { action: 'copy-translation', symbol: 'content_copy' })}
-    </div></div></section>`;
-}
-
-const views = { overview, vocabulary, mindmap, practice, exercise, ielts, reading, listening, chat, reports, report, settings, translate };
-const main = $('#main');
-const menu = $('#menu');
-
-async function render(focusHeading = false) {
-  if (!main) return;
-  const requested = location.hash.slice(1);
-  state.route = Object.hasOwn(views, requested) ? requested : 'overview';
-  const [name, , parent] = routes[state.route];
-  document.title = name + ' · Lazy Learn';
-  main.innerHTML = await views[state.route]();
-  if (state.route === 'translate') showTranslation();
-  if (state.route === 'chat' && state.chat) scrollChat();
-  $$('.nav-link[data-route]').forEach(link => {
-    const active = link.dataset.route === (parent || state.route);
-    link.classList.toggle('active', active);
-    if (active) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  });
-  if (focusHeading) {
-    window.scrollTo(0, 0);
-    $('#page-title')?.focus({ preventScroll: true });
-  }
-}
-function go(route) {
-  if (location.hash === '#' + route) render(true);
-  else location.hash = route;
-}
-function applyTheme(theme) {
-  if (!Object.hasOwn(themes, theme)) theme = 'galaxy';
-  state.theme = theme;
-  document.documentElement.dataset.theme = theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themes[theme][1]);
-  writeStorage('theme', theme);
-  $$('[data-action="theme"]').forEach(el => el.setAttribute('aria-pressed', el.dataset.theme === theme));
-}
-function navLink(route, shortLabel) {
-  const [label, ic] = routes[route];
-  return `<a class="nav-link" data-route="${route}" href="#${route}" aria-label="${h(label)}" title="${h(label)}">${icon(ic)}<span>${h(shortLabel || label)}</span></a>`;
-}
-function initShell() {
-  if (!$('#nav')) return;
-  $('#nav').innerHTML = [
-    ['Không gian học', ['overview', 'vocabulary', 'mindmap', 'practice', 'ielts']],
-    ['Hội thoại', ['chat', 'reports']]
-  ].map(([title, keys]) => `<div class="nav-group"><div class="nav-caption">${title}</div>${keys.map(k => navLink(k)).join('')}</div>`).join('');
-  $('.sidebar-footer').innerHTML = navLink('settings');
-  $('#mobile-nav').innerHTML = navLink('overview', 'Tổng quan') + navLink('vocabulary', 'Từ vựng') + navLink('practice', 'Bài tập') + navLink('chat', 'Hội thoại') +
-    `<button class="nav-link" type="button" data-action="menu" aria-haspopup="dialog">${icon('more_horiz')}<span>Thêm</span></button>`;
-  $('#search-trigger').innerHTML = icon('search') + '<span class="search-label">Tìm màn hình</span><kbd class="kbd">Ctrl K</kbd>';
-  $('#translate-trigger').innerHTML = icon('translate') + '<span>Dịch nhanh</span>';
-  $('#close-menu').innerHTML = icon('close');
-  $('#search-results').innerHTML = Object.keys(routes).filter(key => !routes[key][2]).map(k => navLink(k)).join('');
-}
-function showMenu() {
-  if (!menu) return;
-  const field = $('#global-search');
-  field.value = '';
-  filterMenu('');
-  menu.showModal();
-  field.focus();
-}
-function filterMenu(value) {
-  const q = value.trim().toLocaleLowerCase('vi');
-  const links = $$('#search-results a');
-  for (const link of links) {
-    link.hidden = !link.getAttribute('aria-label').toLocaleLowerCase('vi').includes(q);
-  }
-  const emptyEl = $('#search-empty');
-  if (emptyEl) emptyEl.hidden = links.some(link => !link.hidden);
-}
-function updateVocabulary() {
-  const count = $('#word-count');
-  const results = $('#word-results');
-  if (!results) return;
-  // DB-first: filter the cached DB rows client-side; demo list only when DB offline.
-  if (Array.isArray(state.dbVocab)) {
-    const q = state.query.trim().toLocaleLowerCase('vi');
-    const rows = state.dbVocab.filter(v => !q || `${v.headword} ${v.translation_vi ?? ''}`.toLocaleLowerCase('vi').includes(q));
-    if (count) count.textContent = rows.length + ' từ';
-    results.innerHTML = dbWordList(rows, state.vocabProgressMap);
-    return;
-  }
-  const items = vocabularyItems();
-  if (count) count.textContent = items.length + ' từ';
-  results.innerHTML = wordList(items);
-}
-function speak(text, onError = () => toast('Trình duyệt này không phát được giọng đọc.')) {
-  if (!('speechSynthesis' in window)) { onError(); return false; }
-  const audio = new SpeechSynthesisUtterance(text);
-  audio.lang = 'en-GB';
-  audio.rate = .9;
-  audio.onerror = onError;
-  speechSynthesis.cancel();
-  speechSynthesis.speak(audio);
-  return true;
-}
-function scrollChat() {
-  const log = $('#chat-log');
-  if (log) log.scrollTop = log.scrollHeight;
-}
-async function startChat() {
-  const count = { 'Dễ': 1, 'Trung bình': 2, 'Khó': 4 }[state.difficulty];
-  state.chat = { turn: 0, missions: missionPool.slice(0, count), logs: [['assistant', chatPrompts[0]]] };
-  // DB merge: also open a real Tauri conversation with missions.
-  try {
-    const diff = { 'Dễ': 'easy', 'Trung bình': 'medium', 'Khó': 'hard' }[state.difficulty] || 'easy';
-    const [conv, missions] = await invoke("chat_start_session", { mode: "text", difficulty: diff, topic: null });
-    currentConv = conv.id;
-    if (Array.isArray(missions) && missions.length) state.chat.missions = missions.map(m => m.title);
-  } catch { /* demo session only */ }
-  render();
-  $('#chat-input')?.focus();
-}
-function sendChat(message) {
-  if (/^(kết thúc|end session|stop)[.!]?$/i.test(message)) { endChat(); return; }
-  const setup = state.chat;
-  if (!setup) return;
-  setup.turn++;
-  const response = chatPrompts[Math.min(setup.turn, chatPrompts.length - 1)];
-  const finished = setup.turn === setup.missions.length;
-  const suffix = finished ? ' You’ve finished the practice goals. Type “end session” when you’re ready.' : '';
-  setup.logs.push(['user', message], ['assistant', response + suffix]);
-  const log = $('#chat-log');
-  if (log) log.innerHTML = chatLog();
-  const missions = $('#chat-missions');
-  if (missions) missions.innerHTML = chatMissions();
-  scrollChat();
-  // DB merge: forward the message to the active Tauri conversation (SSE tokens
-  // are appended by the global "chat-token" listener registered above).
-  if (currentConv) {
-    invoke("chat_send", { conversationId: currentConv, text: message })
-      .then((reply) => {
-        if (reply === "__ENDED_BY_VOICE_COMMAND__") { currentConv = null; return; }
-        if (typeof reply === 'string' && reply && state.chat) {
-          state.chat.logs.push(['assistant', reply]);
-          const l = $('#chat-log');
-          if (l) l.innerHTML = chatLog();
-          scrollChat();
-        }
-      })
-      .catch(() => {});
-  }
-}
-function endChat() {
-  if (state.chat) {
-    const completed = state.chat.missions.slice(0, state.chat.turn);
-    state.reports.unshift({
-      title: sampleReport.title, date: new Date().toLocaleDateString('vi-VN'), level: state.difficulty,
-      provider: 'Hội thoại mẫu', logs: state.chat.logs, missions: completed,
-      summary: `Bạn đã gửi ${state.chat.turn} lượt trả lời trong tình huống gọi món.`,
-      advice: sampleReport.advice
-    });
-    writeStorage('reports', state.reports);
-    state.chat = null;
-    state.report = 0;
-  }
-  // DB merge: end the Tauri conversation so transcript + review land in Reports.
-  if (currentConv) {
-    const id = currentConv;
-    currentConv = null;
-    invoke("chat_end_session", { conversationId: id, reason: "manual" }).catch(() => {});
-  }
-  go('report');
-}
-function showTranslation() {
-  const t = state.translation;
-  const item = dictionary[t.index];
-  const result = $('#translation-result');
-  if (!result) return;
-  result.textContent = item
-    ? (t.language === 'vi' ? item.vi : item.en) + '\n' + item.example
-    : t.index === -1 ? 'Bản mẫu chưa có cụm từ này. Hãy thử “confident”, “deadline” hoặc “would you like”.' : 'Nhấn Dịch để xem nghĩa và ví dụ.';
-  const actions = $('#translation-actions');
-  if (actions) actions.hidden = !item;
-}
-async function copyTranslation() {
-  const result = $('#translation-result');
-  try {
-    await navigator.clipboard.writeText(result.textContent);
-    toast('Đã sao chép kết quả.');
-  } catch {
-    const selection = getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(result);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    toast('Kết quả đã được chọn. Dùng lệnh Sao chép của thiết bị.');
-  }
-}
-function markAttempt(key) {
-  if (!state.attempts.includes(key)) state.attempts.push(key);
-  writeStorage('attempts', state.attempts);
-}
-
-window.addEventListener('hashchange', () => render(true));
-document.addEventListener('keydown', event => {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-    event.preventDefault();
-    if (menu && !menu.open) showMenu();
-  }
-});
-document.addEventListener('click', event => {
-  const inMenu = event.target.closest('#search-results a');
-  if (inMenu && menu) menu.close();
-  const control = event.target.closest('[data-action]');
-  if (!control || control.disabled) return;
-  const info = control.dataset;
-  const index = Number(info.index);
-  switch (info.action) {
-    case 'menu': showMenu(); break;
-    case 'close-menu': menu?.close(); break;
-    case 'speak': { const w = dictionary[Number(info.word)]; if (w) speak(w.word); break; }
-    case 'speak-db': speak(info.text || ''); break;
-    case 'star': {
-      const id = Number(info.word);
-      const existing = state.starred.includes(id);
-      state.starred = existing ? state.starred.filter(n => n !== id) : [...state.starred, id];
-      writeStorage('starred', state.starred);
-      updateVocabulary();
-      $(`[data-action="star"][data-word="${id}"]`)?.focus();
-      toast(existing ? 'Đã bỏ đánh dấu.' : 'Đã đánh dấu từ.');
-      break;
-    }
-    case 'pick-topic':
-      state.topic = info.topic;
-      $$('[data-action="pick-topic"]').forEach(el => el.setAttribute('aria-pressed', el.dataset.topic === state.topic));
-      { const td = $('#topic-detail'); if (td) td.innerHTML = topicDetail(); }
-      break;
-    case 'topic-words':
-      state.filter = state.topic; state.query = ''; state.onlyStarred = false; go('vocabulary'); break;
-    case 'open-exercise':
-      state.exercise = index; state.exerciseResult = null; go('exercise'); break;
-    case 'open-db-exercise':
-      toast('Bài tập CSDL id ' + info.id + ' — xem chi tiết trong Bài tập.');
-      break;
-    case 'open-db-test':
-      toast('Đề CSDL id ' + info.id + ' — mở trong IELTS.');
-      break;
-    case 'filter-level':
-      state.exerciseLevelFilter = Number(info.level) || 0;
-      render();
-      break;
-    case 'gen-ielts': {
-      const bandTarget = Number($('#ielts-band')?.value || 7.0);
-      const skill = $('#ielts-skill')?.value || 'reading';
-      const msg = $('#ielts-gen-msg');
-      if (msg) msg.textContent = `Đang tạo đề ${skill} ở band ${bandTarget.toFixed(1)}…`;
-      invoke("gen_ielts_test_cmd", { skill, bandTarget })
-        .then((t) => {
-          if (msg) msg.textContent = 'Đã tạo đề mới: ' + (t?.title ?? 'xong') + '. Xem trong danh sách đề bên dưới.';
-          render();
-        })
-        .catch((e) => { if (msg) msg.textContent = 'Không tạo được đề: ' + e; });
-      break;
-    }
-    case 'reading-pane': {
-      state.readPane = info.pane;
-      const grid = $('.reading-grid');
-      if (grid) grid.dataset.pane = state.readPane;
-      $$('[data-action="reading-pane"]').forEach(el => {
-        const active = el.dataset.pane === state.readPane;
-        el.setAttribute('aria-pressed', active);
-        el.classList.toggle('primary', active);
-      });
-      break;
-    }
-    case 'retry-test': state.quiz[info.kind] = {}; render(); $('#test-form input')?.focus(); break;
-    case 'play-listening': {
-      const trial = state.quiz.listening;
-      const played = speak(listeningScript, () => {
-        trial.played = false;
-        if (state.route === 'listening') render();
-        toast('Không phát được âm thanh. Bạn có thể mở transcript.');
-      });
-      if (played) { trial.played = true; render(); }
-      break;
-    }
-    case 'start-chat': void startChat(); break;
-    case 'end-chat': endChat(); break;
-    case 'dictate': {
-      const input = $('#chat-input');
-      if (input && state.chat) {
-        input.value = ['I’d like a latte, please.', 'A small one, please.', 'Could I have that with oat milk?', 'By card, please.'][Math.min(state.chat.turn, 3)];
-        input.focus(); toast('Đã điền câu mẫu để xem luồng nhập giọng nói.');
-      }
-      break;
-    }
-    case 'open-report': state.dbReportIndex = null; state.report = index; go('report'); break;
-    case 'open-db-report': state.dbReportIndex = index; go('report'); break;
-    case 'theme': applyTheme(info.theme); break;
-    case 'save-translation':
-      if (state.translation.index != null && !state.saved.includes(state.translation.index)) {
-        state.saved.push(state.translation.index);
-        writeStorage('saved', state.saved);
-        toast('Đã lưu vào Từ vựng.');
-      } else toast('Từ này đã có trong danh sách.');
-      break;
-    case 'copy-translation': void copyTranslation(); break;
-  }
-});
-document.addEventListener('input', event => {
-  const input = event.target;
-  if (input.id === 'word-query') { state.query = input.value; updateVocabulary(); }
-  if (input.id === 'global-search') filterMenu(input.value);
-});
-document.addEventListener('change', event => {
-  const input = event.target;
-  if (input.id === 'word-topic') { state.filter = input.value; updateVocabulary(); }
-  if (input.id === 'only-starred') { state.onlyStarred = input.checked; updateVocabulary(); }
-  if (input.id === 'chat-difficulty') state.difficulty = input.value;
-  if (input.form?.id === 'test-form') {
-    const quiz = state.quiz[input.form.dataset.kind];
-    quiz.answers ??= {};
-    quiz.answers[Number(input.name.slice(1))] = Number(input.value);
-  }
-});
-document.addEventListener('submit', event => {
-  const form = event.target;
-  event.preventDefault();
-  const data = new FormData(form);
-  switch (form.id) {
-    case 'exercise-form': {
-      const e = exercises[state.exercise];
-      const answer = String(data.get('answer')).trim().toLowerCase().replace(/[.!?]+$/, '');
-      const correct = e.answers.includes(answer);
-      const feedback = $('#exercise-feedback');
-      if (feedback) {
-        feedback.textContent = correct ? 'Chính xác!' : 'Đáp án mẫu: ' + e.answers[0];
-        feedback.classList.toggle('mint', correct);
-      }
-      markAttempt('exercise:' + state.exercise);
-      // 7. Record the answer for each vocab word involved (updates SRS level badge).
-      for (const ans of e.answers) {
-        const word = dictionary.find(d => d.word.toLowerCase() === ans.toLowerCase());
-        if (word) void recordAnswerForWord(word.word, correct);
-      }
-      break;
-    }
-    case 'test-form': {
-      const kind = form.dataset.kind;
-      const trial = state.quiz[kind];
-      trial.score = tests[kind].questions.filter((q, i) => Number(data.get('q' + i)) === q[2]).length;
-      markAttempt(kind);
-      // 7. Record answers for vocab words appearing in the test questions/options.
-      const words = new Set();
-      tests[kind].questions.forEach(([, options, key]) => {
-        [...options, options[key]].forEach(opt => {
-          const w = dictionary.find(d => d.word.toLowerCase() === String(opt).toLowerCase());
-          if (w) words.add(w.word);
-        });
-      });
-      words.forEach(w => void recordAnswerForWord(w, trial.score > 0));
-      render();
-      $('#test-form [role="status"]')?.scrollIntoView({ block: 'nearest' });
-      break;
-    }
-    case 'exercise-config-form': {
-      // 2. Persist each exercise-engine setting key via set_exercise_config_cmd.
-      const keys = {
-        interval_hours: 'exercise.interval_hours',
-        batch_size: 'exercise.batch_size',
-        level: 'exercise.level',
-        band_target: 'ielts.band_target',
-      };
-      const msg = $('#exercise-config-msg');
-      const saves = Object.entries(keys).map(([name, key]) =>
-        invoke("set_exercise_config_cmd", { key, value: Number(data.get(name)) })
-          .then(() => null)
-          .catch((e) => `${key} (${typeof e === 'string' ? e : 'lỗi không xác định'})`)
-      );
-      Promise.all(saves).then(failed => {
-        if (msg) msg.textContent = failed.length
-          ? 'Một số mục chưa lưu được: ' + failed.join('; ')
-          : 'Đã lưu cấu hình bài tập vào CSDL.';
-        if (!failed.length) toast('Đã lưu cấu hình bài tập.');
-      });
-      break;
-    }
-    case 'chat-form': {
-      const message = String(data.get('message')).trim();
-      if (message) { form.reset(); sendChat(message); }
-      break;
-    }
-    case 'settings-form': {
-      state.settings = { provider: String(data.get('provider')), model: String(data.get('model')).trim(), hotkey: String(data.get('hotkey')).trim() };
-      writeStorage('settings', state.settings);
-      toast('Đã lưu cấu hình mẫu.');
-      // DB merge: persist to the Tauri/Postgres settings store as well.
-      invoke("save_settings_cmd", {
-        settings: {
-          chat_mode: state.settings.provider,
-          mistral_model: state.settings.model,
-          popup_hotkey: state.settings.hotkey,
-        },
-      }).then(() => toast('Đã lưu vào CSDL.')).catch(() => {});
-      break;
-    }
-    case 'translate-form': {
-      const source = String(data.get('source')).trim();
-      const index = dictionary.findIndex(item => item.word === source.toLowerCase().replace(/[.!?]+$/, ''));
-      state.translation = { input: source, language: String(data.get('language')), index };
-      showTranslation();
-      // DB merge: also run the real translation engine (LibreTranslate/lookup).
-      invoke("translate_text", { text: source, from: "en", to: String(data.get('language')) })
-        .then((res) => {
-          const elRes = $('#translation-result');
-          if (elRes && res && res.result_text) elRes.textContent = res.result_text;
-        })
-        .catch(() => {});
-      break;
-    }
-  }
+  go("chat");
+  setTimeout(() => void sendChat(`Please explain the meaning, usage, and examples of: "${phrase}"`), 100);
 });
 
 initShell();
 applyTheme(state.theme);
-render();
+await render();
+
+const pendingExplain = await invoke("take_explain_phrase_cmd").catch(() => null);
+if (pendingExplain) {
+  go("chat");
+  setTimeout(() => void sendChat(`Please explain the meaning, usage, and examples of: "${pendingExplain}"`), 100);
+}

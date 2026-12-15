@@ -34,15 +34,17 @@ pub struct HybridProvider {
     pool: sqlx::PgPool,
     http: reqwest::Client,
     libre_url: String,
+    allow_cloud_fallback: bool,
 }
 
 impl HybridProvider {
-    pub fn new(pool: sqlx::PgPool, libre_url: String) -> Self {
+    pub fn new(pool: sqlx::PgPool, libre_url: String, allow_cloud_fallback: bool) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(4))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { pool, http, libre_url }
+        Self { pool, http, libre_url, allow_cloud_fallback }
     }
 }
 
@@ -77,6 +79,14 @@ fn lemma_candidates(word_lower: &str) -> Vec<String> {
                 cands.push(stem.to_string());
                 if suf == "ing" {
                     cands.push(format!("{stem}e"));
+                }
+                if (suf == "ing" || suf == "ed") && stem.len() >= 3 {
+                    let bytes = stem.as_bytes();
+                    let last = bytes[bytes.len() - 1];
+                    let prev = bytes[bytes.len() - 2];
+                    if last == prev && last.is_ascii_alphabetic() {
+                        cands.push(stem[..stem.len() - 1].to_string());
+                    }
                 }
             }
         }
@@ -177,26 +187,28 @@ impl TranslationProvider for HybridProvider {
             }));
         }
 
-        // 4. Final fallback via Mistral API for multi-word idioms or non-WordNet terms.
-        if let Ok(key) = std::env::var("MISTRAL_API_KEY") {
-            if !key.trim().is_empty() {
-                let model = std::env::var("MISTRAL_CHAT_MODEL").unwrap_or_else(|_| "mistral-small-latest".into());
-                let mistral = MistralProvider::new(key.trim().to_string(), model);
-                let prompt = format!(
-                    "Give a concise 1-line English dictionary definition (part of speech + meaning) for: \"{cleaned}\""
-                );
-                if let Ok(out) = mistral
-                    .complete(&[ChatMessage { role: "user".into(), content: prompt }])
-                    .await
-                {
-                    let def = out.trim().to_string();
-                    if !def.is_empty() {
-                        return Ok(Some(TranslationResult {
-                            direction: "en-en".into(),
-                            source_text: trimmed.to_string(),
-                            result_text: def,
-                            provider: "mistral-en-en".into(),
-                        }));
+        // 4. Final fallback via Mistral API (only when cloud fallback is enabled).
+        if self.allow_cloud_fallback {
+            if let Ok(key) = std::env::var("MISTRAL_API_KEY") {
+                if !key.trim().is_empty() {
+                    let model = std::env::var("MISTRAL_CHAT_MODEL").unwrap_or_else(|_| "mistral-small-latest".into());
+                    let mistral = MistralProvider::new(key.trim().to_string(), model);
+                    let prompt = format!(
+                        "Give a concise 1-line English dictionary definition (part of speech + meaning) for: \"{cleaned}\""
+                    );
+                    if let Ok(out) = mistral
+                        .complete(&[ChatMessage { role: "user".into(), content: prompt }])
+                        .await
+                    {
+                        let def = out.trim().to_string();
+                        if !def.is_empty() {
+                            return Ok(Some(TranslationResult {
+                                direction: "en-en".into(),
+                                source_text: trimmed.to_string(),
+                                result_text: def,
+                                provider: "mistral-en-en".into(),
+                            }));
+                        }
                     }
                 }
             }
@@ -255,24 +267,26 @@ impl TranslationProvider for HybridProvider {
             }
         }
 
-        // 3. Mistral API fallback if key is present and non-empty.
-        if let Ok(key) = std::env::var("MISTRAL_API_KEY") {
-            if !key.trim().is_empty() {
-                let model = std::env::var("MISTRAL_CHAT_MODEL").unwrap_or_else(|_| "mistral-small-latest".into());
-                let mistral = MistralProvider::new(key.trim().to_string(), model);
-                let prompt = format!(
-                    "Translate the following {from} text to {to}. Return ONLY the translation, no explanation:\n{trimmed}"
-                );
-                if let Ok(out) = mistral
-                    .complete(&[ChatMessage { role: "user".into(), content: prompt }])
-                    .await
-                {
-                    return Ok(TranslationResult {
-                        direction,
-                        source_text: trimmed.to_string(),
-                        result_text: out.trim().to_string(),
-                        provider: "mistral-fallback".into(),
-                    });
+        // 3. Mistral API fallback if cloud fallback is enabled and key is present.
+        if self.allow_cloud_fallback {
+            if let Ok(key) = std::env::var("MISTRAL_API_KEY") {
+                if !key.trim().is_empty() {
+                    let model = std::env::var("MISTRAL_CHAT_MODEL").unwrap_or_else(|_| "mistral-small-latest".into());
+                    let mistral = MistralProvider::new(key.trim().to_string(), model);
+                    let prompt = format!(
+                        "Translate the following {from} text to {to}. Return ONLY the translation, no explanation:\n{trimmed}"
+                    );
+                    if let Ok(out) = mistral
+                        .complete(&[ChatMessage { role: "user".into(), content: prompt }])
+                        .await
+                    {
+                        return Ok(TranslationResult {
+                            direction,
+                            source_text: trimmed.to_string(),
+                            result_text: out.trim().to_string(),
+                            provider: "mistral-fallback".into(),
+                        });
+                    }
                 }
             }
         }

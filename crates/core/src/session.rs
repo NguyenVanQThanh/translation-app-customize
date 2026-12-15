@@ -15,10 +15,15 @@ use crate::models::{Conversation, Difficulty, EndedReason, SessionMission};
 /// before the text ever reaches the chat model.
 pub const VOICE_END_COMMANDS: [&str; 4] = ["kết thúc", "end session", "stop", "tạm biệt"];
 
-/// Returns true if `text` (lowercased, trimmed) is an instant-end voice command.
+/// Returns true if `text` (normalized, stripped of outer punctuation) exactly matches
+/// an instant-end voice command.
 pub fn is_voice_end_command(text: &str) -> bool {
-    let t = text.trim().to_lowercase();
-    VOICE_END_COMMANDS.iter().any(|c| t == *c || t.ends_with(c))
+    let t = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .trim()
+        .to_lowercase();
+    VOICE_END_COMMANDS.iter().any(|c| t == *c)
 }
 
 /// Prompt template used when the session starts: the AI proposes missions
@@ -196,14 +201,16 @@ pub async fn end_session(
         extract_json_object(&raw).unwrap_or_else(|| json!({"summary": raw}))
     };
 
-    // 3. Persist ended_reason and review.
+    // 3. Persist ended_reason atomically; skip review generation if already ended.
     let reason_str = match reason {
         EndedReason::VoiceCommand => "voice_command",
         EndedReason::AllMissionsDone => "all_missions_done",
         EndedReason::AiSuggested => "ai_suggested",
         EndedReason::Manual => "manual",
     };
-    db::end_conversation(pool, conversation_id, reason_str).await?;
+    if !db::end_conversation(pool, conversation_id, reason_str).await? {
+        return Ok(());
+    }
     db::save_review(pool, conversation_id, &review_json, provider.name(), provider.model()).await?;
     Ok(())
 }
@@ -227,9 +234,12 @@ mod tests {
     #[test]
     fn voice_end_commands_detected() {
         assert!(is_voice_end_command("kết thúc"));
+        assert!(is_voice_end_command("  Kết thúc! "));
         assert!(is_voice_end_command("  End Session "));
-        assert!(is_voice_end_command("stop"));
+        assert!(is_voice_end_command("stop."));
         assert!(!is_voice_end_command("stop by the shop"));
+        assert!(!is_voice_end_command("where is the bus stop"));
+        assert!(!is_voice_end_command("I can't stop."));
         assert!(!is_voice_end_command("hello there"));
     }
 

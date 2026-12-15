@@ -1,4 +1,4 @@
-// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! Exercise scheduler cron logic and pending-batch notification check
 //! (plan exercise-engine-v2 §Exercise generation cronjob). The tokio loops themselves
 //! live in src-tauri; these functions are the testable core.
@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
+use crate::chat::ChatProvider;
 use crate::exercise_config;
 use crate::exercise_gen;
 use crate::models::ExerciseGeneration;
@@ -16,7 +17,7 @@ use crate::models::ExerciseGeneration;
 /// 2. Skip if `now - last_generation < interval_hours`.
 /// 3. Skip if pending (unfinished) exercises from the latest generation >= batch_size.
 /// 4. Otherwise generate a batch. Returns Ok(true) when a batch was generated.
-pub async fn tick_once(pool: &PgPool) -> anyhow::Result<bool> {
+pub async fn tick_once(pool: &PgPool, provider: &dyn ChatProvider) -> anyhow::Result<bool> {
     // 1. Config.
     let cfg = exercise_config::get_exercise_config(pool).await?;
 
@@ -45,7 +46,7 @@ pub async fn tick_once(pool: &PgPool) -> anyhow::Result<bool> {
     }
 
     // 4. Generate the batch.
-    exercise_gen::gen_exercises_batch(pool, cfg.batch_size as i32, cfg.level as i32, cfg.band_target).await?;
+    exercise_gen::gen_exercises_batch(pool, provider, cfg.batch_size as i32, cfg.level as i32, cfg.band_target).await?;
     Ok(true)
 }
 
@@ -56,7 +57,7 @@ pub async fn refresh_generation_status(pool: &PgPool) -> anyhow::Result<()> {
            SET completed_count = COALESCE(x.cnt, 0),
                status = CASE WHEN COALESCE(x.cnt, 0) >= g.total_count THEN 'completed' ELSE 'pending' END
            FROM (
-               SELECT g2.id AS gid, count(a.id)::int AS cnt
+               SELECT g2.id AS gid, count(DISTINCT a.exercise_id)::int AS cnt
                FROM exercise_generations g2
                LEFT JOIN unnest(g2.exercise_ids) AS eid ON true
                LEFT JOIN exercise_attempts a ON a.exercise_id = eid AND a.finished_at IS NOT NULL

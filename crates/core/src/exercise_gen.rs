@@ -1,4 +1,4 @@
-// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
 //! AI exercise & IELTS test generation through the Mistral chat client
 //! (plan exercise-engine-v2). All prompts demand STRICT JSON so the response can be
 //! parsed without a live DB at compile time.
@@ -8,8 +8,9 @@ use anyhow::Context;
 use sqlx::PgPool;
 use serde_json::{json, Value};
 
-use crate::chat::{ChatMessage, ChatProvider, MistralProvider};
+use crate::chat::{ChatMessage, ChatProvider};
 use crate::exercise_config::MAX_BAND_TARGET;
+use crate::models::IeltsTest;
 
 /// Exercise types the batch generator can emit (plan §Exercise generation cronjob).
 pub const EXERCISE_TYPES: [&str; 5] =
@@ -24,11 +25,6 @@ fn db_exercise_type(t: &str) -> &'static str {
         "ielts_listening" => "ielts_listening",
         _ => "fill_blank",
     }
-}
-
-/// Mistral provider from env (MISTRAL_API_KEY / MISTRAL_CHAT_MODEL), reusing the chat module client.
-fn mistral_provider() -> anyhow::Result<MistralProvider> {
-    MistralProvider::from_env()
 }
 
 /// Extract a JSON value from a model reply that may be wrapped in ```json fences or prose.
@@ -109,7 +105,13 @@ async fn vocab_sample(pool: &PgPool, limit: i64) -> anyhow::Result<String> {
 /// 2. Call Mistral `complete` and parse the STRICT JSON array.
 /// 3. Insert each exercise into `exercises` (enum type cast from the plan-level type).
 /// 4. Insert the `exercise_generations` row (status pending) and return its id.
-pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32, band_target: f64) -> anyhow::Result<i32> {
+pub async fn gen_exercises_batch(
+    pool: &PgPool,
+    provider: &dyn ChatProvider,
+    batch_size: i32,
+    level: i32,
+    band_target: f64,
+) -> anyhow::Result<i32> {
     // 1. Prompt.
     let sample = vocab_sample(pool, 20).await.unwrap_or_default();
     let prompt = batch_prompt(batch_size, level, &sample);
@@ -118,8 +120,7 @@ pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32, ban
         ChatMessage { role: "user".into(), content: prompt },
     ];
 
-    // 2. Call the model and parse.
-    let provider = mistral_provider()?;
+    // 2. Call the active provider and parse.
     let reply = provider.complete(&messages).await?;
     let parsed = parse_json_reply(&reply)?;
     let items = parsed.as_array().context("model reply is not a JSON array of exercises")?;
@@ -134,7 +135,7 @@ pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32, ban
         let payload = item.get("payload").cloned().unwrap_or(Value::Null);
         let (eid,): (i32,) = sqlx::query_as(
             r#"INSERT INTO exercises (topic_id, type, title, payload, level, band_target)
-               VALUES (NULL, $1::exercise_type, $2, $3, $4, $5) RETURNING id"#,
+               VALUES (NULL, $1::exercise_type, $2, $3, $4, $5::float8::numeric(2,1)) RETURNING id"#,
         )
         .bind(db_exercise_type(t))
         .bind(title)
@@ -213,7 +214,12 @@ Reply with the JSON object only, no markdown fences."#
 /// 2. Build the structured prompt and call Mistral `complete`.
 /// 3. Parse the JSON object; derive the combined passage/transcript text.
 /// 4. Insert into `ielts_tests` with `parts` JSONB + band_target and return the test id.
-pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> anyhow::Result<i32> {
+pub async fn gen_ielts_test(
+    pool: &PgPool,
+    provider: &dyn ChatProvider,
+    skill: &str,
+    band_target: f64,
+) -> anyhow::Result<IeltsTest> {
     // 1. Validate inputs.
     anyhow::ensure!(skill == "reading" || skill == "listening", "skill must be 'reading' or 'listening'");
     let band = crate::exercise_config::validate_band_target(band_target);
@@ -228,7 +234,6 @@ pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> any
         ChatMessage { role: "system".into(), content: "You are a strict JSON generator. Reply with JSON only.".into() },
         ChatMessage { role: "user".into(), content: prompt },
     ];
-    let provider = mistral_provider()?;
     let reply = provider.complete(&messages).await?;
 
     // 3. Parse and derive text.
@@ -253,9 +258,10 @@ pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> any
     let duration_min = if skill == "reading" { 60 } else { 40 };
 
     // 4. Insert.
-    let (id,): (i32,) = sqlx::query_as(
-        r#"INSERT INTO ielts_tests (skill, title, passage_text, parts, duration_min, band_target)
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"#,
+    let test = sqlx::query_as::<_, IeltsTest>(
+        r#"INSERT INTO ielts_tests (skill, title, passage_text, parts, duration_min, band_target, generated_by)
+           VALUES ($1, $2, $3, $4, $5, $6::float8::numeric(2,1), 'ai_cron')
+           RETURNING id, skill, title, audio_url, passage_text, parts, duration_min, band_target::float8 AS band_target"#,
     )
     .bind(skill)
     .bind(&title)
@@ -265,5 +271,5 @@ pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> any
     .bind(band)
     .fetch_one(pool)
     .await?;
-    Ok(id)
+    Ok(test)
 }

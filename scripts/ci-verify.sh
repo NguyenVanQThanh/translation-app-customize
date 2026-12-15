@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-14 | updatedBy: Mistral Vibe
-# CI verification: unit+smoke tests (offline) then autobot e2e phases M1..M6 against
-# a real Postgres (set DATABASE_URL; in docker use host.docker.internal).
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+# CI verification: offline unit+smoke tests, workspace check, then isolated autobot M1..M7.
 # Usage: bash scripts/ci-verify.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-echo "=== cargo test -p app-core (offline unit/smoke) ==="
-cargo test -p app-core 2>&1 | tail -40
-
-echo "=== autobot e2e phases ==="
 rc=0
-for p in M1 M2 M3 M4 M5 M6; do
-  echo "--- phase $p ---"
-  if ! cargo run -q -p autobot -- --phase "$p" 2>&1; then rc=1; fi
-done
+echo "=== cargo test --workspace (offline unit/smoke) ==="
+if ! cargo test --workspace 2>&1; then
+  rc=1
+fi
+
+echo "=== autobot isolated e2e phases (M1..M7) ==="
+if ! cargo run -q -p autobot -- --phase all 2>&1; then
+  rc=1
+fi
+
 echo "=== ci-verify exit=$rc ==="
 exit $rc

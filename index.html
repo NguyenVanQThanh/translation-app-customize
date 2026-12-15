@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe -->
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity -->
 <html lang="vi" data-theme="galaxy">
 <head>
   <meta charset="UTF-8" />
@@ -12,29 +12,28 @@
   <a class="skip" href="#main" onclick="document.getElementById('main').focus();return false">Đến nội dung chính</a>
   <div class="shell">
     <aside class="sidebar">
-      <a class="brand" href="#overview" aria-label="Translation App · Tổng quan"><span>Translation App</span></a>
-      <nav id="nav" aria-label="Điều hướng chính">
-        <div class="nav-group">
-          <div class="nav-caption">Không gian học</div>
-          <a class="nav-link" data-route="overview" href="#overview" aria-label="Tổng quan" title="Tổng quan"><span class="icon" aria-hidden="true">dashboard</span><span>Tổng quan</span></a>
-          <a class="nav-link" data-route="vocabulary" href="#vocabulary" aria-label="Từ vựng" title="Từ vựng"><span class="icon" aria-hidden="true">book_2</span><span>Từ vựng</span></a>
-          <a class="nav-link" data-route="mindmap" href="#mindmap" aria-label="Sơ đồ chủ đề" title="Sơ đồ chủ đề"><span class="icon" aria-hidden="true">account_tree</span><span>Sơ đồ chủ đề</span></a>
-          <a class="nav-link" data-route="practice" href="#practice" aria-label="Bài tập" title="Bài tập"><span class="icon" aria-hidden="true">edit_note</span><span>Bài tập</span></a>
-          <a class="nav-link" data-route="ielts" href="#ielts" aria-label="IELTS" title="IELTS"><span class="icon" aria-hidden="true">headphones</span><span>IELTS</span></a>
-        </div>
-        <div class="nav-group">
-          <div class="nav-caption">Hội thoại</div>
-          <a class="nav-link" data-route="chat" href="#chat" aria-label="Hội thoại AI" title="Hội thoại AI"><span class="icon" aria-hidden="true">chat_bubble</span><span>Hội thoại AI</span></a>
-          <a class="nav-link" data-route="reports" href="#reports" aria-label="Báo cáo" title="Báo cáo"><span class="icon" aria-hidden="true">bar_chart</span><span>Báo cáo</span></a>
-        </div>
-      </nav>
-      <div class="sidebar-footer">
-        <a class="nav-link" data-route="settings" href="#settings" aria-label="Cài đặt" title="Cài đặt"><span class="icon" aria-hidden="true">settings</span><span>Cài đặt</span></a>
-      </div>
+      <a class="brand" href="#overview" aria-label="Translation App · Tổng quan">
+        <svg width="42" height="42" viewBox="0 0 42 42" fill="none" aria-hidden="true" style="flex:none;border-radius:12px;border:1px solid #8063bb75;background:linear-gradient(135deg,#211939,#30205a)">
+          <path d="M11 12h4.2v15.6H22V30H11V12Zm14 0h4.2v15.6H35V30H25V12Z" fill="#E5D7FF"/>
+          <circle cx="32.5" cy="12.5" r="3" fill="#B59CFF"/>
+        </svg>
+        <span>Translation App</span>
+      </a>
+      <nav id="nav" aria-label="Điều hướng chính"></nav>
+      <div class="sidebar-footer"></div>
     </aside>
-    <div class="content">
+    <div class="workspace">
       <header class="topbar">
         <div class="topbar-left"><span class="top-label">Không gian học tiếng Anh</span></div>
+        <div class="topbar-mobile">
+          <a class="brand" href="#overview">
+            <svg width="32" height="32" viewBox="0 0 42 42" fill="none" aria-hidden="true" style="flex:none;border-radius:9px;border:1px solid #8063bb75;background:linear-gradient(135deg,#211939,#30205a)">
+              <path d="M11 12h4.2v15.6H22V30H11V12Zm14 0h4.2v15.6H35V30H25V12Z" fill="#E5D7FF"/>
+              <circle cx="32.5" cy="12.5" r="3" fill="#B59CFF"/>
+            </svg>
+            <span>Translation App</span>
+          </a>
+        </div>
         <div class="topbar-right">
           <button id="search-trigger" class="btn quiet" type="button" data-action="menu" aria-label="Tìm màn hình" aria-haspopup="dialog"></button>
           <a id="translate-trigger" class="btn desktop-only" href="#translate"></a>
@@ -42,7 +41,7 @@
         </div>
       </header>
       <div id="db-banner" class="banner" hidden></div>
-      <main id="main" tabindex="-1"></main>
+      <main class="content" id="main" tabindex="-1"></main>
     </div>
   </div>
   <nav class="mobile-nav" id="mobile-nav" aria-label="Điều hướng trên điện thoại"></nav>
