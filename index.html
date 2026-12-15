@@ -1,34 +1,59 @@
 <!doctype html>
-<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity -->
-<html lang="en">
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe -->
+<html lang="vi" data-theme="galaxy">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0D1020" />
   <title>Translation App</title>
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
-  <nav id="tabs">
-    <button data-tab="dashboard" class="active">Dashboard</button>
-    <button data-tab="vocab">Vocabulary</button>
-    <button data-tab="mindmap">Mindmap</button>
-    <button data-tab="exercises">Exercises</button>
-    <button data-tab="ielts">IELTS</button>
-    <button data-tab="chat">AI Chat</button>
-    <button data-tab="reports">Reports</button>
-    <button data-tab="settings">Settings</button>
-  </nav>
-  <div id="db-banner" class="banner" hidden></div>
-  <main>
-    <section id="tab-dashboard" class="tab active"></section>
-    <section id="tab-vocab" class="tab"></section>
-    <section id="tab-mindmap" class="tab"></section>
-    <section id="tab-exercises" class="tab"></section>
-    <section id="tab-ielts" class="tab"></section>
-    <section id="tab-chat" class="tab"></section>
-    <section id="tab-reports" class="tab"></section>
-    <section id="tab-settings" class="tab"></section>
-  </main>
+  <a class="skip" href="#main" onclick="document.getElementById('main').focus();return false">Đến nội dung chính</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="Translation App · Tổng quan"><span>Translation App</span></a>
+      <nav id="nav" aria-label="Điều hướng chính">
+        <div class="nav-group">
+          <div class="nav-caption">Không gian học</div>
+          <a class="nav-link" data-route="overview" href="#overview" aria-label="Tổng quan" title="Tổng quan"><span class="icon" aria-hidden="true">dashboard</span><span>Tổng quan</span></a>
+          <a class="nav-link" data-route="vocabulary" href="#vocabulary" aria-label="Từ vựng" title="Từ vựng"><span class="icon" aria-hidden="true">book_2</span><span>Từ vựng</span></a>
+          <a class="nav-link" data-route="mindmap" href="#mindmap" aria-label="Sơ đồ chủ đề" title="Sơ đồ chủ đề"><span class="icon" aria-hidden="true">account_tree</span><span>Sơ đồ chủ đề</span></a>
+          <a class="nav-link" data-route="practice" href="#practice" aria-label="Bài tập" title="Bài tập"><span class="icon" aria-hidden="true">edit_note</span><span>Bài tập</span></a>
+          <a class="nav-link" data-route="ielts" href="#ielts" aria-label="IELTS" title="IELTS"><span class="icon" aria-hidden="true">headphones</span><span>IELTS</span></a>
+        </div>
+        <div class="nav-group">
+          <div class="nav-caption">Hội thoại</div>
+          <a class="nav-link" data-route="chat" href="#chat" aria-label="Hội thoại AI" title="Hội thoại AI"><span class="icon" aria-hidden="true">chat_bubble</span><span>Hội thoại AI</span></a>
+          <a class="nav-link" data-route="reports" href="#reports" aria-label="Báo cáo" title="Báo cáo"><span class="icon" aria-hidden="true">bar_chart</span><span>Báo cáo</span></a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <a class="nav-link" data-route="settings" href="#settings" aria-label="Cài đặt" title="Cài đặt"><span class="icon" aria-hidden="true">settings</span><span>Cài đặt</span></a>
+      </div>
+    </aside>
+    <div class="content">
+      <header class="topbar">
+        <div class="topbar-left"><span class="top-label">Không gian học tiếng Anh</span></div>
+        <div class="topbar-right">
+          <button id="search-trigger" class="btn quiet" type="button" data-action="menu" aria-label="Tìm màn hình" aria-haspopup="dialog"></button>
+          <a id="translate-trigger" class="btn desktop-only" href="#translate"></a>
+          <a class="avatar desktop-only" href="#settings" aria-label="Cài đặt" title="Cài đặt">TA</a>
+        </div>
+      </header>
+      <div id="db-banner" class="banner" hidden></div>
+      <main id="main" tabindex="-1"></main>
+    </div>
+  </div>
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Điều hướng trên điện thoại"></nav>
+  <dialog id="menu" aria-labelledby="menu-title">
+    <div class="pane-head"><h2 id="menu-title">Tìm màn hình</h2><button class="btn icon-only quiet" id="close-menu" type="button" aria-label="Đóng" data-action="close-menu"></button></div>
+    <label class="field-label"><span>Tên màn hình</span><input type="search" class="field search-field" id="global-search" placeholder="Ví dụ: IELTS"></label>
+    <nav class="dialog-links" id="search-results" aria-label="Màn hình"></nav>
+    <p class="empty" id="search-empty" hidden>Không tìm thấy màn hình.</p>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript><p>Hãy bật JavaScript để sử dụng ứng dụng.</p></noscript>
   <script type="module" src="/src/app.js"></script>
 </body>
 </html>
