@@ -23,11 +23,13 @@ pub async fn get_vocab_progress(pool: &PgPool, vocab_id: i32) -> anyhow::Result<
 }
 
 /// Load (vocab_id, level, points) for every tracked word.
-pub async fn get_all_vocab_progress(pool: &PgPool) -> anyhow::Result<Vec<(i32, i32, i32)>> {
-    let rows: Vec<(i32, i32, i32)> =
-        sqlx::query_as("SELECT vocab_id, level, points FROM vocab_progress ORDER BY level DESC, points DESC, vocab_id")
-            .fetch_all(pool)
-            .await?;
+pub async fn get_all_vocab_progress(pool: &PgPool) -> anyhow::Result<Vec<VocabProgress>> {
+    let rows = sqlx::query_as::<_, VocabProgress>(
+        "SELECT vocab_id, level, points, correct_count, wrong_count, last_reviewed, created_at, updated_at \
+         FROM vocab_progress ORDER BY level DESC, points DESC, vocab_id",
+    )
+    .fetch_all(pool)
+    .await?;
     Ok(rows)
 }
 

@@ -109,7 +109,7 @@ async fn vocab_sample(pool: &PgPool, limit: i64) -> anyhow::Result<String> {
 /// 2. Call Mistral `complete` and parse the STRICT JSON array.
 /// 3. Insert each exercise into `exercises` (enum type cast from the plan-level type).
 /// 4. Insert the `exercise_generations` row (status pending) and return its id.
-pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32) -> anyhow::Result<i32> {
+pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32, band_target: f64) -> anyhow::Result<i32> {
     // 1. Prompt.
     let sample = vocab_sample(pool, 20).await.unwrap_or_default();
     let prompt = batch_prompt(batch_size, level, &sample);
@@ -133,22 +133,24 @@ pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32) -> 
         let title = item.get("title").and_then(Value::as_str).unwrap_or("Exercise");
         let payload = item.get("payload").cloned().unwrap_or(Value::Null);
         let (eid,): (i32,) = sqlx::query_as(
-            r#"INSERT INTO exercises (topic_id, type, title, payload)
-               VALUES (NULL, $1::exercise_type, $2, $3) RETURNING id"#,
+            r#"INSERT INTO exercises (topic_id, type, title, payload, level, band_target)
+               VALUES (NULL, $1::exercise_type, $2, $3, $4, $5) RETURNING id"#,
         )
         .bind(db_exercise_type(t))
         .bind(title)
         .bind(&payload)
+        .bind(level)
+        .bind(band_target)
         .fetch_one(pool)
         .await?;
         exercise_ids.push(eid);
     }
 
-    // 4. Insert the generation row.
+    // 4. Insert the generation row, then backfill generation_id on the exercises.
     let total = exercise_ids.len() as i32;
-    let config = json!({ "batch_size": batch_size, "level": level });
+    let config = json!({ "batch_size": batch_size, "level": level, "band_target": band_target });
     let (gen_id,): (i32,) = sqlx::query_as(
-        r#"INSERT INTO exercise_generations (config, exercise_ids, status, total_count, completed_count)
+        r#"INSERT INTO exercise_generations (config_snapshot, exercise_ids, status, total_count, completed_count)
            VALUES ($1, $2, 'pending', $3, 0) RETURNING id"#,
     )
     .bind(&config)
@@ -156,6 +158,11 @@ pub async fn gen_exercises_batch(pool: &PgPool, batch_size: i32, level: i32) -> 
     .bind(total)
     .fetch_one(pool)
     .await?;
+    sqlx::query("UPDATE exercises SET generation_id = $1 WHERE id = ANY($2)")
+        .bind(gen_id)
+        .bind(&exercise_ids)
+        .execute(pool)
+        .await?;
     Ok(gen_id)
 }
 
@@ -205,7 +212,7 @@ Reply with the JSON object only, no markdown fences."#
 /// 1. Validate skill and clamp band_target to [5.0, 8.0] (0.5 steps).
 /// 2. Build the structured prompt and call Mistral `complete`.
 /// 3. Parse the JSON object; derive the combined passage/transcript text.
-/// 4. Insert into `ielts_tests` with `parts` JSONB + band_score and return the test id.
+/// 4. Insert into `ielts_tests` with `parts` JSONB + band_target and return the test id.
 pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> anyhow::Result<i32> {
     // 1. Validate inputs.
     anyhow::ensure!(skill == "reading" || skill == "listening", "skill must be 'reading' or 'listening'");
@@ -247,7 +254,7 @@ pub async fn gen_ielts_test(pool: &PgPool, skill: &str, band_target: f64) -> any
 
     // 4. Insert.
     let (id,): (i32,) = sqlx::query_as(
-        r#"INSERT INTO ielts_tests (skill, title, passage_text, parts, duration_min, band_score)
+        r#"INSERT INTO ielts_tests (skill, title, passage_text, parts, duration_min, band_target)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"#,
     )
     .bind(skill)

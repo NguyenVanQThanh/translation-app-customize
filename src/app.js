@@ -1216,10 +1216,10 @@ async function settings() {
   const exCfg = await dbOrDemo(invoke("get_exercise_config_cmd"), () => null);
   const ieltsCfg = await dbOrDemo(invoke("get_ielts_config_cmd"), () => null);
   const exVal = (key, dflt) => exCfg ? Number(exCfg[key] ?? exCfg['exercise.' + key] ?? dflt) : dflt;
-  const minInterval = exVal('min_interval_hours', 1);
-  const maxInterval = exVal('max_interval_hours', 24);
+  const minInterval = exCfg?.min?.interval_hours ?? exVal('min_interval_hours', 1);
+  const maxInterval = exCfg?.max?.interval_hours ?? exVal('max_interval_hours', 24);
   const intervalHours = Math.min(maxInterval, Math.max(minInterval, exVal('interval_hours', 4)));
-  const batchSize = Math.min(20, Math.max(3, exVal('batch_size', 5)));
+  const batchSize = Math.min(exCfg?.max?.batch_size ?? 20, Math.max(exCfg?.min?.batch_size ?? 3, exVal('batch_size', 5)));
   const exLevel = Math.min(3, Math.max(1, exVal('level', 2)));
   const bandTarget = Math.min(8.0, Number(ieltsCfg?.band_target ?? ieltsCfg?.['ielts.band_target'] ?? 7.0));
   const bands = [];
@@ -1633,11 +1633,13 @@ document.addEventListener('submit', event => {
       };
       const msg = $('#exercise-config-msg');
       const saves = Object.entries(keys).map(([name, key]) =>
-        invoke("set_exercise_config_cmd", { key, value: Number(data.get(name)) }).then(() => null).catch(() => key)
+        invoke("set_exercise_config_cmd", { key, value: Number(data.get(name)) })
+          .then(() => null)
+          .catch((e) => `${key} (${typeof e === 'string' ? e : 'lỗi không xác định'})`)
       );
       Promise.all(saves).then(failed => {
         if (msg) msg.textContent = failed.length
-          ? 'Một số mục chưa lưu được (CSDL offline): ' + failed.join(', ')
+          ? 'Một số mục chưa lưu được: ' + failed.join('; ')
           : 'Đã lưu cấu hình bài tập vào CSDL.';
         if (!failed.length) toast('Đã lưu cấu hình bài tập.');
       });

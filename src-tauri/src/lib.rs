@@ -184,6 +184,17 @@ async fn build_popup_payload(state: &AppState, text: &str) -> PopupPayload {
 #[tauri::command]
 async fn db_status_cmd(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let connected = state.pool.read().await.is_some();
+    if !connected {
+        // Auto-retry: if the startup connect failed, try again now (DB may have come up).
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://app:app@127.0.0.1:5433/translation_app".into());
+        if let Ok(pool) = app_core::db::connect(Some(&url)).await {
+            let _ = app_core::db::run_migrations(&pool).await;
+            *state.pool.write().await = Some(pool);
+            *state.db_error.write().await = None;
+            return Ok(serde_json::json!({ "connected": true, "error": null }));
+        }
+    }
     let error = state.db_error.read().await.clone();
     Ok(serde_json::json!({ "connected": connected, "error": error }))
 }
@@ -676,7 +687,7 @@ async fn get_vocab_progress_cmd(state: State<'_, AppState>, vocab_id: i32) -> Re
 }
 
 #[tauri::command]
-async fn get_all_vocab_progress_cmd(state: State<'_, AppState>) -> Result<Vec<(i32, i32, i32)>, String> {
+async fn get_all_vocab_progress_cmd(state: State<'_, AppState>) -> Result<Vec<app_core::models::VocabProgress>, String> {
     let pool = get_pool(&state).await?;
     app_core::vocab_progress::get_all_vocab_progress(&pool)
         .await
@@ -692,6 +703,16 @@ async fn record_answer_cmd(
 ) -> Result<VocabProgress, String> {
     let pool = get_pool(&state).await?;
     app_core::vocab_progress::record_answer(&pool, vocab_id, correct)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_pending_generations_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<app_core::models::ExerciseGeneration>, String> {
+    let pool = get_pool(&state).await?;
+    app_core::scheduler::list_pending_generations(&pool)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -996,6 +1017,7 @@ pub fn run() {
             save_settings_cmd,
             get_vocab_progress_cmd,
             get_all_vocab_progress_cmd,
+            get_pending_generations_cmd,
             record_answer_cmd,
             get_exercise_config_cmd,
             set_exercise_config_cmd,

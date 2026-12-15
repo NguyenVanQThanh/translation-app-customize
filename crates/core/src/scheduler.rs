@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 use crate::exercise_config;
 use crate::exercise_gen;
+use crate::models::ExerciseGeneration;
 
 /// One scheduler tick: generate a new batch only when due AND the previous batch is mostly done.
 /// 1. Read the exercise config (interval_hours, batch_size, level) from settings.
@@ -21,7 +22,7 @@ pub async fn tick_once(pool: &PgPool) -> anyhow::Result<bool> {
 
     // 2. Due check against the newest generation's timestamp.
     let last: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT max(created_at) FROM exercise_generations").fetch_one(pool).await?;
+        sqlx::query_scalar("SELECT max(generated_at) FROM exercise_generations").fetch_one(pool).await?;
     if let Some(ts) = last {
         if Utc::now() - ts < chrono::Duration::hours(cfg.interval_hours) {
             return Ok(false);
@@ -31,7 +32,7 @@ pub async fn tick_once(pool: &PgPool) -> anyhow::Result<bool> {
     // 3. Pending count of the latest generation (exercises without a finished attempt).
     let (pending,): (i64,) = sqlx::query_as(
         r#"SELECT count(*) FROM unnest(
-               (SELECT exercise_ids FROM exercise_generations ORDER BY created_at DESC, id DESC LIMIT 1)
+               (SELECT exercise_ids FROM exercise_generations ORDER BY generated_at DESC, id DESC LIMIT 1)
            ) AS eid
            WHERE NOT EXISTS (
                SELECT 1 FROM exercise_attempts a WHERE a.exercise_id = eid AND a.finished_at IS NOT NULL
@@ -44,7 +45,7 @@ pub async fn tick_once(pool: &PgPool) -> anyhow::Result<bool> {
     }
 
     // 4. Generate the batch.
-    exercise_gen::gen_exercises_batch(pool, cfg.batch_size as i32, cfg.level as i32).await?;
+    exercise_gen::gen_exercises_batch(pool, cfg.batch_size as i32, cfg.level as i32, cfg.band_target).await?;
     Ok(true)
 }
 
@@ -82,4 +83,17 @@ pub async fn pending_incomplete_generations(pool: &PgPool) -> anyhow::Result<i64
     .fetch_one(pool)
     .await?;
     Ok(n)
+}
+
+/// List pending generations with incomplete exercises (for the frontend banner/panel).
+pub async fn list_pending_generations(pool: &PgPool) -> anyhow::Result<Vec<ExerciseGeneration>> {
+    refresh_generation_status(pool).await?;
+    let rows = sqlx::query_as::<_, ExerciseGeneration>(
+        "SELECT id, config_snapshot, exercise_ids, status, total_count, completed_count, generated_at \
+         FROM exercise_generations WHERE status = 'pending' AND completed_count < total_count \
+         ORDER BY generated_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }

@@ -127,7 +127,7 @@ pub struct IeltsTest {
     pub passage_text: Option<String>,
     pub parts: serde_json::Value,
     pub duration_min: i32,
-    pub band_score: Option<f64>,
+    pub band_target: Option<f64>,
 }
 
 /// Per-word spaced-repetition state (migration 0004 `vocab_progress` table).
@@ -144,12 +144,12 @@ pub struct VocabProgress {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ExerciseGeneration {
     pub id: i32,
-    pub config: serde_json::Value,
+    pub config_snapshot: serde_json::Value,
     pub exercise_ids: Vec<i32>,
     pub status: String,
     pub total_count: i32,
     pub completed_count: i32,
-    pub created_at: DateTime<Utc>,
+    pub generated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
