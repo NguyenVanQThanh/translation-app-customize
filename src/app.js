@@ -4,6 +4,8 @@
 //         chat, reports, report, settings, translate.
 // The exercise route runs a multi-question session flow (guide → question → feedback → results)
 // over the built-in static exercises; DB-generated exercises keep the legacy single/multi form.
+// W-A: `state.lang` ('vi' | 'en') drives hint language (meaning-based {vi,en} hints) and the
+// translate-mode default (EN-VI vs EN-EN).
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -16,6 +18,7 @@ import {
 const state = {
   route: "overview",
   theme: readStorage("theme", "galaxy"),
+  lang: readStorage("lang", "vi"),
   starredIds: readStorage("starred_ids", []),
   onlyStarred: false,
   showAddVocab: false,
@@ -51,8 +54,18 @@ const state = {
   dbReviews: [],
   activeReport: null,
   settingsCache: {},
-  translation: { input: "", language: "vi", result: "", enEn: "", enVi: "" },
+  // W-A: `language` stays "" until the user picks a mode manually; the translate view
+  // then defaults to state.lang (vi → EN-VI, en → EN-EN).
+  translation: { input: "", language: "", result: "", enEn: "", enVi: "" },
 };
+
+/** W-A: resolve a question's hint to the active UI language (supports legacy string hints). */
+function hintText(q) {
+  const hint = q?.hint;
+  if (!hint) return "";
+  if (typeof hint === "string") return hint;
+  return hint[state.lang] ?? hint.vi ?? "";
+}
 
 // --- DB status banner ---
 async function checkDbStatus() {
@@ -192,6 +205,34 @@ async function recordAnswerForWord(wordText, correct) {
   }
 }
 
+// --- Screenshot capture of results screens (html2canvas → PNG via Rust) ---
+/** Render a results DOM node to PNG with html2canvas and save it through the Rust backend.
+ * 1. Dynamically import html2canvas so a missing bundle never breaks the app build.
+ * 2. Render the target element to a canvas at 2x scale, convert to a PNG data URL.
+ * 3. Invoke `save_screenshot_cmd` to write the file, then toast the saved path.
+ */
+async function captureResults(targetId) {
+  const el = document.getElementById(targetId);
+  if (!el) {
+    toast("Không tìm thấy vùng kết quả để chụp.");
+    return;
+  }
+  toast("Đang chụp màn hình…");
+  try {
+    // 1. Lazy-load html2canvas (pure JS, safe inside the Tauri WebView).
+    const { default: html2canvas } = await import("html2canvas");
+    // 2. Canvas at 2x scale for a crisp PNG; transparent background keeps the theme.
+    const canvas = await html2canvas(el, { backgroundColor: null, scale: 2 });
+    const dataUrl = canvas.toDataURL("image/png");
+    // 3. Persist via Rust command and confirm with the returned path.
+    const filename = `results-${Date.now()}`;
+    const path = await invoke("save_screenshot_cmd", { dataUrl, filename });
+    toast(`Đã lưu ảnh chụp màn hình: ${path}`);
+  } catch (e) {
+    toast("Chụp màn hình thất bại: " + e);
+  }
+}
+
 // --- 1. Overview ---
 async function overview() {
   if (!(await checkDbStatus())) {
@@ -323,6 +364,17 @@ async function mindmap() {
     )
   );
   state.topicCounts = new Map(countPairs);
+  // 2. Parent topics also count vocab from their descendants (recursive), so a root
+  //    like "IELTS Preparation" shows the total words of Reading/Listening children.
+  const childrenOf = (pid) => state.dbTopics.filter((t) => t.parent_id === pid);
+  const countWithDescendants = (t) => {
+    let total = state.topicCounts.get(t.id) ?? 0;
+    for (const c of childrenOf(t.id)) total += countWithDescendants(c);
+    return total;
+  };
+  for (const t of state.dbTopics) {
+    if (t.parent_id === null) state.topicCounts.set(t.id, countWithDescendants(t));
+  }
 
   if (!state.selectedTopicId || !state.dbTopics.some((t) => t.id === state.selectedTopicId)) {
     state.selectedTopicId = state.dbTopics[0]?.id ?? null;
@@ -725,7 +777,7 @@ function renderSessionQuestion(ex, typeLabel) {
     <section class="pane stack">
       <h2 lang="en">${h(q.prompt)}</h2>
       ${inputHtml}
-      ${s.hintShown ? `<p class="explanation-box">${icon("lightbulb")} Gợi ý: ${h(q.hint)} <span class="muted">(-1 XP)</span></p>` : ""}
+      ${s.hintShown ? `<p class="explanation-box">${icon("lightbulb")} Gợi ý: ${h(hintText(q))} <span class="muted">(-1 XP)</span></p>` : ""}
       <div class="row">
         ${button("Gợi ý", { action: "use-hint", symbol: "lightbulb", style: "hint-btn", attr: s.hintShown ? "disabled" : "" })}
         ${button("Nộp bài", { action: "submit-answer", symbol: "check", style: "primary" })}
@@ -800,13 +852,14 @@ function renderSessionResults(ex, typeLabel) {
       </li>`;
     })
     .join("");
-  return header(ex.title, typeLabel, back("practice")) + `<div class="stack">
+  return header(ex.title, typeLabel, back("practice")) + `<div class="stack" id="session-results">
     <section class="pane result-card">
       <h2>Kết quả bài làm</h2>
       ${ring}
       <div class="grid cols-3" style="margin-top:16px">${stats.map(([n, label]) => `<div class="pane stat"><strong>${h(n)}</strong><p class="muted small">${h(label)}</p></div>`).join("")}</div>
       <div class="actions" style="justify-content:center;margin-top:16px">
         ${button("Làm lại", { action: "restart-session", symbol: "replay", style: "primary" })}
+        ${button("Chụp màn hình", { action: "capture-results", symbol: "photo_camera", attr: 'data-target="session-results"' })}
         ${button("Quay lại", { action: "back-to-practice", symbol: "arrow_back", style: "quiet" })}
       </div>
     </section>
@@ -878,7 +931,7 @@ function exercise() {
   return header(ex.title, typeLabel, back("practice")) + `<section class="pane stack prose">
     <h2>Trả lời câu hỏi</h2>
     <p lang="en">${h(promptText)}</p>
-    ${p.hint ? `<p class="muted small">Gợi ý: ${h(p.hint)}</p>` : ""}
+    ${p.hint ? `<p class="muted small">Gợi ý: ${h(hintText(p))}</p>` : ""}
     <form id="db-exercise-form" class="stack compact" data-id="${ex.id}" data-kind="single">
       ${options
         ? `<fieldset class="question">${options.map((o) => `<label class="choice" lang="en"><input type="radio" name="answer" value="${h(o)}" required><span>${h(o)}</span></label>`).join("")}</fieldset>`
@@ -1148,13 +1201,14 @@ function ieltsResultsHtml(s) {
     [fmtClock(r.timeUsedSec), "Thời gian làm", "schedule", "warm"],
     [r.band.toFixed(1), "Band ước tính", "emoji_events", ""],
   ];
-  return header(t.title, `Kết quả · IELTS ${ieltsSkillLabel(s.kind)}`, back("ielts")) + `<div class="stack">
+  return header(t.title, `Kết quả · IELTS ${ieltsSkillLabel(s.kind)}`, back("ielts")) + `<div class="stack" id="ielts-results">
     <section class="pane result-card stack compact">
       <div class="pane-head" style="justify-content:center"><h2>Kết quả bài làm</h2>${badge(`Band ước tính ${r.band.toFixed(1)}`, "mint")}</div>
       ${r.auto ? `<p class="muted small" role="status">Hết giờ — bài đã được nộp tự động.</p>` : ""}
       <div class="grid cols-4" style="margin:14px 0">${stats.map(([n, label, ic, color]) => `<div class="pane stat">${tile(ic, color)}<div><p>${label}</p><strong>${n}</strong></div></div>`).join("")}</div>
       <div class="actions" style="justify-content:center">
         ${button("Làm lại", { action: "restart-ielts", symbol: "replay", style: "primary" })}
+        ${button("Chụp màn hình", { action: "capture-results", symbol: "photo_camera", attr: 'data-target="ielts-results"' })}
         ${button("Về trang IELTS", { to: "ielts", style: "quiet" })}
       </div>
     </section>
@@ -1467,7 +1521,7 @@ async function report() {
   const newVocab = Array.isArray(r.new_vocabulary) ? r.new_vocabulary : [];
   const missionsObj = r.missions_result && typeof r.missions_result === "object" ? Object.entries(r.missions_result) : [];
 
-  return header(`Session #${r.conversation_id}`, `${r.difficulty ?? "free"} · ${r.provider ?? ""}/${r.model ?? ""}`, `${button("Xuất .md", { action: "export-report-md" })} ${button("In / PDF", { action: "print-report" })} ${back("reports")}`) + `<div class="grid split">
+  return header(`Session #${r.conversation_id}`, `${r.difficulty ?? "free"} · ${r.provider ?? ""}/${r.model ?? ""}`, `${button("Xuất .md", { action: "export-report-md" })} ${button("In / PDF", { action: "print-report" })} ${button("Chụp màn hình", { action: "capture-results", symbol: "photo_camera", attr: 'data-target="report-detail"' })} ${back("reports")}`) + `<div class="grid split" id="report-detail">
     <section class="pane stack"><h2>Bản chép lời</h2><div class="chat-log">
       ${msgs.map((m) => `<div class="message ${h(m.role)}"><small class="muted">${m.role === "user" ? "Bạn" : "AI"}</small><p lang="en">${h(m.content)}</p></div>`).join("") || empty("Không có tin nhắn.")}
     </div></section>
@@ -1518,6 +1572,12 @@ async function settings() {
         <h2>Giao diện</h2>
         <div class="theme-options" aria-label="Theme">${options}</div>
         <p class="muted small">Lựa chọn được lưu trong thiết bị này.</p>
+        <h2 style="margin-top:14px">Ngôn ngữ gợi ý &amp; dịch</h2>
+        <div class="theme-options" role="group" aria-label="Ngôn ngữ gợi ý và dịch">
+          <button type="button" class="theme-card" data-action="lang" data-lang="vi" aria-pressed="${state.lang === "vi"}"><span>Tiếng Việt</span></button>
+          <button type="button" class="theme-card" data-action="lang" data-lang="en" aria-pressed="${state.lang === "en"}"><span>English</span></button>
+        </div>
+        <p class="muted small">VI: gợi ý bằng tiếng Việt, dịch Anh → Việt. EN: English hints, EN → EN (WordNet).</p>
       </section>
       <section class="pane stack">
         <h2>AI và phím tắt</h2>
@@ -1560,14 +1620,16 @@ async function settings() {
 // --- 9. Translate Route ---
 function translate() {
   const t = state.translation;
+  // W-A: manual choice wins; otherwise the mode default follows state.lang (vi → EN-VI, en → EN-EN).
+  const mode = t.language || state.lang;
   return header("Dịch nhanh", "Tra cứu WordNet EN–EN (155k+ từ) và dịch EN ↔ VI.") + `<section class="popup-preview" aria-label="Cửa sổ dịch nhanh">
     <div class="popup-title">${icon("translate")} Dịch đoạn đã chọn</div>
     <div class="popup-body">
       <form id="translate-form" class="stack compact">
         <label class="field-label"><span>Cụm từ tiếng Anh</span><textarea class="field" required maxlength="600" name="source" lang="en">${h(t.input)}</textarea></label>
         <label class="field-label"><span>Chế độ</span><select class="field" name="language">
-          <option value="vi" ${t.language === "vi" ? "selected" : ""}>Anh → Việt</option>
-          <option value="en" ${t.language === "en" ? "selected" : ""}>Anh → Anh</option>
+          <option value="vi" ${mode === "vi" ? "selected" : ""}>Anh → Việt</option>
+          <option value="en" ${mode === "en" ? "selected" : ""}>Anh → Anh</option>
         </select></label>
         <div><button type="submit" class="btn primary">Dịch</button></div>
       </form>
@@ -1952,9 +2014,23 @@ document.addEventListener("click", async (event) => {
     case "print-report":
       window.print();
       break;
+    case "capture-results":
+      await captureResults(info.target || "session-results");
+      break;
     case "theme":
       applyTheme(info.theme);
       break;
+    case "lang": {
+      // W-A: switch hint/translate language ('vi' | 'en'), persist, and re-render.
+      const lang = info.lang === "en" ? "en" : "vi";
+      if (lang !== state.lang) {
+        state.lang = lang;
+        writeStorage("lang", lang);
+      }
+      $$('[data-action="lang"]').forEach((el) => el.setAttribute("aria-pressed", el.dataset.lang === lang));
+      await render();
+      break;
+    }
     case "save-translation":
       if (!state.translation.input) break;
       await invoke("add_vocab_cmd", {
@@ -2183,7 +2259,8 @@ document.addEventListener("submit", async (event) => {
     case "translate-form": {
       // 1. Update result box in-place so form inputs/focus remain intact.
       const source = String(data.get("source") || "").trim();
-      const lang = String(data.get("language") || "vi");
+      // W-A: fall back to state.lang so the mode default follows the settings language toggle.
+      const lang = String(data.get("language") || state.lang || "vi");
       const resEl = $("#translation-result");
       const actEl = $("#translation-actions");
       const speakBtn = $("#translate-speak-btn");

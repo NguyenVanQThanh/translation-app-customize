@@ -1,5 +1,6 @@
 // createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
 // UI routes, theme definitions, starfield backdrop, exercise type metadata, static exercise sessions, and pure DOM helpers.
+// W-A: every exercise `hint` is now a meaning-based { vi, en } object (what the word/answer MEANS, not the first letter).
 // Dynamic domain data (vocab, topics, DB exercises, IELTS tests, chat, reports, settings) comes from Postgres via Tauri IPC;
 // the built-in `exercises` below are static multi-question sessions used by the exercise session flow.
 
@@ -63,7 +64,7 @@ export const exercises = [
         type: 'fill',
         answer: 'fine',
         explanation: "'I'm fine, thanks' is the standard polite reply to 'How are you?' in English.",
-        hint: "The answer starts with the letter 'f'…",
+        hint: { vi: "Từ này nghĩa là 'khỏe, ổn' — câu trả lời lịch sự chuẩn cho 'How are you?'", en: "The word means 'healthy / well' — the standard polite reply to 'How are you?'" },
         vocabId: 1,
       },
       {
@@ -72,7 +73,7 @@ export const exercises = [
         options: ['The bill, please', 'Give me the money paper', 'Where is my invoice?', 'Pay now!'],
         answer: 'The bill, please',
         explanation: "'The bill, please' is natural and polite; the other options sound rude or unnatural.",
-        hint: 'Chọn cách nói lịch sự nhất…',
+        hint: { vi: "Nghĩa là 'the bill, please' — cách lịch sự để xin tính tiền ở nhà hàng.", en: "It means 'the bill, please' — the polite way to ask for the bill at a restaurant." },
         vocabId: 2,
       },
       {
@@ -80,7 +81,7 @@ export const exercises = [
         type: 'fill',
         answer: ['book', 'reserve'],
         explanation: "'Book a table' (đặt bàn) is the common phrase; 'reserve a table' is also correct.",
-        hint: "Động từ có nghĩa là 'đặt trước'…",
+        hint: { vi: "Động từ này nghĩa là 'đặt trước' (đặt bàn, đặt vé…).", en: "The verb means 'to reserve in advance' (a table, a ticket…)." },
         vocabId: 3,
       },
       {
@@ -88,7 +89,7 @@ export const exercises = [
         type: 'translate',
         answer: 'Can you recommend a good restaurant?',
         explanation: "'Recommend' = giới thiệu (gợi ý), 'a good restaurant' = một nhà hàng ngon. Câu tự nhiên nhất bắt đầu bằng 'Can you…'.",
-        hint: "Bắt đầu bằng 'Can you…'",
+        hint: { vi: "'Giới thiệu' = 'recommend'; câu tự nhiên là 'Bạn có thể giới thiệu…?' (Can you recommend…?).", en: "'Recommend' means 'to suggest something good'; the natural phrase is 'Can you recommend…?'" },
         vocabId: 4,
       },
       {
@@ -97,7 +98,7 @@ export const exercises = [
         options: ["You're welcome", 'Yes', 'OK fine', 'No thanks'],
         answer: "You're welcome",
         explanation: "'You're welcome' is the standard reply to 'Thank you' in English.",
-        hint: "Đáp án là cách đáp lại lời cảm ơn lịch sự…",
+        hint: { vi: "Nghĩa là 'không có gì / đừng khách sáo' — lời đáp chuẩn cho 'Thank you'.", en: "It means 'you are welcome' — the standard reply to 'Thank you'." },
         vocabId: 5,
       },
     ],
@@ -115,7 +116,7 @@ export const exercises = [
         type: 'translate',
         answer: ['The meeting has been postponed until Friday', 'The meeting was postponed to Friday'],
         explanation: "'Postpone' = hoãn; 'has been postponed until Friday' dùng thì hiện tại hoàn thành để nhấn mạnh kết quả ở hiện tại.",
-        hint: "Động từ 'hoãn' là 'postpone'…",
+        hint: { vi: "'Hoãn' = 'postpone'; cả câu có nghĩa là 'Cuộc họp bị hoãn đến thứ Sáu'.", en: "'Postpone' means 'to delay'; the sentence means 'The meeting has been moved to Friday'." },
         vocabId: 6,
       },
       {
@@ -123,7 +124,7 @@ export const exercises = [
         type: 'fill',
         answer: ['send', 'submit'],
         explanation: "'Send/submit the report' = gửi/nộp báo cáo — cả hai đều dùng được trong email công việc.",
-        hint: "Động từ có nghĩa là 'gửi'…",
+        hint: { vi: "Động từ này nghĩa là 'gửi / nộp' (báo cáo) trong email công việc.", en: "The verb means 'to send / submit' (the report) in a business email." },
         vocabId: 7,
       },
       {
@@ -132,7 +133,7 @@ export const exercises = [
         options: ['Best regards,', 'See ya!', 'Cheers mate', 'Bye bye'],
         answer: 'Best regards,',
         explanation: "'Best regards' là cách kết thư trang trọng và phổ biến trong email công việc; các đáp án còn lại quá thân mật.",
-        hint: 'Chọn cách kết thư trang trọng…',
+        hint: { vi: "'Best regards' nghĩa là 'trân trọng' — cách kết thư trang trọng trong email công việc.", en: "'Best regards' means 'with best wishes' — the professional way to close a business email." },
         vocabId: 8,
       },
       {
@@ -140,7 +141,7 @@ export const exercises = [
         type: 'translate',
         answer: ['I need an extension of one more week', 'I need one more week extension', 'I need a one-week extension'],
         explanation: "'Extension' = sự gia hạn; 'one more week' = thêm một tuần nữa.",
-        hint: "'Gia hạn' = 'extension'…",
+        hint: { vi: "'Gia hạn' = 'extension'; 'thêm một tuần' = 'one more week'.", en: "'Extension' means 'extra time granted'; 'one more week' means 'an additional week'." },
         vocabId: 9,
       },
       {
@@ -148,7 +149,7 @@ export const exercises = [
         type: 'fill',
         answer: ['schedule', 'set up', 'arrange'],
         explanation: "'Schedule/set up a call' = lên lịch một cuộc gọi — đều là cách nói tự nhiên trong công việc.",
-        hint: "Động từ có nghĩa là 'lên lịch'…",
+        hint: { vi: "Động từ này nghĩa là 'sắp xếp / lên lịch' một cuộc gọi.", en: "The verb means 'to arrange / schedule' a call." },
         vocabId: 10,
       },
       {
@@ -157,7 +158,7 @@ export const exercises = [
         options: ['time limit', 'holiday', 'salary', 'meeting room'],
         answer: 'time limit',
         explanation: "'Deadline' = hạn chót, tương đương 'time limit' (giới hạn thời gian).",
-        hint: "'Deadline' nghĩa là 'hạn chót'…",
+        hint: { vi: "'Deadline' nghĩa là 'hạn chót' — giới hạn thời gian để hoàn thành việc gì đó.", en: "'Deadline' means 'the latest time by which something must be done' — a time limit." },
         vocabId: 11,
       },
     ],
@@ -176,7 +177,7 @@ export const exercises = [
         options: ['The information is not stated in the passage', 'The answer is false', "You don't know", 'Skip the question'],
         answer: 'The information is not stated in the passage',
         explanation: "'NOT GIVEN' nghĩa là thông tin đó không được nhắc đến trong bài đọc — không phải 'sai' (FALSE).",
-        hint: "Phân biệt với 'FALSE'…",
+        hint: { vi: "'NOT GIVEN' nghĩa là thông tin không được nhắc đến trong bài đọc — khác với 'FALSE' (thông tin sai).", en: "'NOT GIVEN' means the information is not mentioned in the passage — unlike 'FALSE' (the information contradicts it)." },
         vocabId: 12,
       },
       {
@@ -184,7 +185,7 @@ export const exercises = [
         type: 'fill',
         answer: 'believe',
         explanation: "'Believe that…' = tin rằng…; sau 'many people' cần một động từ ở số nhiều.",
-        hint: "Động từ có nghĩa là 'tin rằng'…",
+        hint: { vi: "Động từ này nghĩa là 'tin rằng' điều gì đó là đúng.", en: "The verb means 'to believe' — to accept that something is true." },
         vocabId: 13,
       },
       {
@@ -192,7 +193,7 @@ export const exercises = [
         type: 'translate',
         answer: ['According to the passage, air pollution is increasing', 'According to the text, air pollution is increasing'],
         explanation: "'According to the passage' = theo đoạn văn; 'is increasing' = đang gia tăng (hiện tại tiếp diễn).",
-        hint: "'Theo đoạn văn' = 'According to the passage'…",
+        hint: { vi: "'Theo đoạn văn' = 'According to the passage'; 'đang gia tăng' = 'is increasing'.", en: "'According to the passage' means 'as stated in the text'; 'is increasing' means 'is getting larger'." },
         vocabId: 14,
       },
       {
@@ -201,7 +202,7 @@ export const exercises = [
         options: ['In conclusion', 'By the way', 'To be honest', 'Anyway'],
         answer: 'In conclusion',
         explanation: "'In conclusion' = kết lại, dùng trong văn học thuật để mở đầu phần kết; các cụm còn lại mang tính khẩu ngữ.",
-        hint: "Cụm dùng để 'kết lại' trong bài viết học thuật…",
+        hint: { vi: "'In conclusion' nghĩa là 'kết lại' — cụm mở đầu phần kết trong bài viết học thuật.", en: "'In conclusion' means 'to sum up' — the standard opening for the conclusion of an academic essay." },
         vocabId: 15,
       },
       {
@@ -209,7 +210,7 @@ export const exercises = [
         type: 'fill',
         answer: 'focused',
         explanation: "'Focus on' = tập trung vào; ở thì quá khứ đơn với chủ ngữ số ít là 'focused'.",
-        hint: "Động từ ở thì quá khứ: 'focus' + …",
+        hint: { vi: "'Focus on' nghĩa là 'tập trung vào'; ở thì quá khứ đơn là 'focused'.", en: "'Focus on' means 'to concentrate on'; the past tense form is 'focused'." },
         vocabId: 16,
       },
       {
@@ -218,7 +219,7 @@ export const exercises = [
         options: ['4', '3', '5', '6'],
         answer: '4',
         explanation: 'Bài thi IELTS Listening gồm 4 sections (4 phần) với độ khó tăng dần.',
-        hint: 'Số bé hơn 5…',
+        hint: { vi: "IELTS Listening gồm 4 phần (sections) với độ khó tăng dần.", en: "The IELTS Listening test has 4 sections with increasing difficulty." },
         vocabId: 17,
       },
       {
@@ -226,7 +227,7 @@ export const exercises = [
         type: 'translate',
         answer: ['The results show a significant improvement', 'The findings show a significant improvement'],
         explanation: "'Show a significant improvement' = cho thấy sự cải thiện đáng kể — cụm thông dụng trong IELTS Writing Task 1.",
-        hint: "'Đáng kể' = 'significant'…",
+        hint: { vi: "'Đáng kể' = 'significant' — một sự thay đổi lớn, rõ rệt.", en: "'Significant' means 'large or important enough to be noticed' — a considerable change." },
         vocabId: 18,
       },
     ],

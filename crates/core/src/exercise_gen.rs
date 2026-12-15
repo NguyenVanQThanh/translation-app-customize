@@ -44,13 +44,13 @@ fn parse_json_reply(reply: &str) -> anyhow::Result<Value> {
         trimmed
     };
 
-    // 2. Slice to the outermost JSON container.
+    // 2. Slice from the first '{'/'[' and parse the FIRST complete JSON value,
+    //    ignoring any trailing prose/characters the model appends.
     let start = body.find(['{', '[']).context("no JSON container in model reply")?;
-    let end = body.rfind(['}', ']']).context("no JSON container end in model reply")?;
-    anyhow::ensure!(end > start, "malformed JSON container in model reply");
-
-    // 3. Parse.
-    serde_json::from_str(&body[start..=end]).context("model reply is not valid JSON")
+    let mut stream = serde_json::Deserializer::from_str(&body[start..]).into_iter::<Value>();
+    stream
+        .next()
+        .context("model reply is not valid JSON")?.map_err(|e| anyhow::anyhow!("model reply is not valid JSON: {e}"))
 }
 
 /// Prompt for one batch of mixed exercises at the configured difficulty level.

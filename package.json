@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
+    "html2canvas": "^1.4.1",
     "vis-network": "^9"
   },
   "devDependencies": {

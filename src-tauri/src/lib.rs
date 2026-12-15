@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tokio::sync::{Mutex, RwLock};
 
@@ -320,6 +321,42 @@ async fn hide_popup_cmd(app: AppHandle) -> Result<(), String> {
         let _ = w.hide();
     }
     Ok(())
+}
+
+/// Save a results screenshot (PNG data URL from html2canvas) under {app_data_dir}/captures/.
+/// 1. Strip the `data:image/png;base64,` prefix and base64-decode the payload.
+/// 2. Sanitize the filename, create the captures dir, and write `{filename}.png`.
+/// 3. Return the full saved path so the frontend can toast it.
+#[tauri::command]
+async fn save_screenshot_cmd(
+    app: AppHandle,
+    data_url: String,
+    filename: String,
+) -> Result<String, String> {
+    // 1. Split the data URL and decode the base64 body.
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, body)| body)
+        .ok_or_else(|| "Dữ liệu ảnh không hợp lệ: thiếu phần base64 sau dấu phẩy.".to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("Giải mã base64 thất bại: {e}"))?;
+    // 2. Keep the filename filesystem-safe, then ensure the captures dir exists.
+    let safe: String = filename
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe = if safe.is_empty() { "screenshot".to_string() } else { safe };
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Không lấy được app data dir: {e}"))?
+        .join("captures");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục captures: {e}"))?;
+    let path = dir.join(format!("{safe}.png"));
+    std::fs::write(&path, &bytes).map_err(|e| format!("Không ghi được file ảnh: {e}"))?;
+    // 3. Hand the full path back to the webview.
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1116,6 +1153,7 @@ pub fn run() {
             set_ielts_config_cmd,
             gen_exercises_now_cmd,
             gen_ielts_test_cmd,
+            save_screenshot_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running translation-app");

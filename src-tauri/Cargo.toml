@@ -1,4 +1,4 @@
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe (W-B review capture)
 [package]
 name = "translation-app"
 version = "0.1.0"
@@ -28,3 +28,4 @@ sqlx.workspace = true
 futures-util.workspace = true
 dotenvy = "0.15"
 notify-rust = "4"
+base64 = "0.22"
