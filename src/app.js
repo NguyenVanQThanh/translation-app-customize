@@ -404,6 +404,8 @@ async function mindmap() {
       </div>
       <div class="mindmap">
         <div class="core">Từ vựng của bạn</div>
+        <div class="trunk"></div>
+        <div class="branches">
         ${state.dbTopics
           .map((t) => {
             const wc = state.topicCounts.get(t.id) ?? 0;
@@ -412,6 +414,7 @@ async function mindmap() {
             </button>`;
           })
           .join("") || empty("Chưa có chủ đề nào.")}
+        </div>
       </div>
     </section>
     <section class="pane" id="topic-detail">${detailHtml}</section>
@@ -1753,6 +1756,12 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     if (menu && !menu.open) showMenu();
   }
+  // 1. Enter inside the global search dialog navigates to the first visible result.
+  if (event.key === "Enter" && event.target.id === "global-search") {
+    event.preventDefault();
+    const first = $("#search-results a:not([hidden])");
+    if (first) { location.hash = first.getAttribute("href"); menu?.close(); }
+  }
 });
 
 document.addEventListener("click", async (event) => {
@@ -1765,6 +1774,9 @@ document.addEventListener("click", async (event) => {
   switch (info.action) {
     case "menu":
       showMenu();
+      break;
+    case "toggle-sidebar":
+      document.querySelector(".shell")?.classList.toggle("collapsed");
       break;
     case "close-menu":
       menu?.close();
