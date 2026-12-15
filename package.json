@@ -12,6 +12,7 @@
     "vis-network": "^9"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "vite": "^6"
   }
 }
