@@ -1,4 +1,4 @@
-# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+# createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
 [package]
 name = "translation-app"
 version = "0.1.0"
@@ -27,3 +27,4 @@ anyhow.workspace = true
 sqlx.workspace = true
 futures-util.workspace = true
 dotenvy = "0.15"
+notify-rust = "4"

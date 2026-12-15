@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
 //! Tauri app wiring: state (db pool, providers, event bus, settings), IPC commands
 //! used by the webview frontend, single system-tray icon + menu, and popup capture flow.
 //! 1. AppState & env loader — 2. IPC commands — 3. run() with tray, windows & hotkey.
@@ -11,9 +11,10 @@ use tokio::sync::{Mutex, RwLock};
 
 use app_core::chat::{ChatProvider, MistralProvider, OllamaProvider, StubProvider};
 use app_core::events::{EventBus, LocalEventBus};
+use app_core::exercise_config::ExerciseConfigView;
 use app_core::models::{
     Conversation, DashboardStats, EndedReason, Exercise, IeltsTest, Message, NewVocab, PopupPayload,
-    SessionMission, SessionReview, Topic, TopicLink, Vocab,
+    SessionMission, SessionReview, Topic, TopicLink, Vocab, VocabProgress,
 };
 use app_core::session;
 use app_core::translate::{HybridProvider, MockProvider, TranslationProvider, TranslationResult};
@@ -664,6 +665,90 @@ async fn save_settings_cmd(
     Ok(())
 }
 
+// --- Exercise engine v2 commands (plan docs/plan/exercise-engine-v2.md, Phase 3) ---
+
+#[tauri::command]
+async fn get_vocab_progress_cmd(state: State<'_, AppState>, vocab_id: i32) -> Result<VocabProgress, String> {
+    let pool = get_pool(&state).await?;
+    app_core::vocab_progress::get_vocab_progress(&pool, vocab_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_all_vocab_progress_cmd(state: State<'_, AppState>) -> Result<Vec<(i32, i32, i32)>, String> {
+    let pool = get_pool(&state).await?;
+    app_core::vocab_progress::get_all_vocab_progress(&pool)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Record one answer per word and apply the SM-2-like points/level transitions.
+#[tauri::command]
+async fn record_answer_cmd(
+    state: State<'_, AppState>,
+    vocab_id: i32,
+    correct: bool,
+) -> Result<VocabProgress, String> {
+    let pool = get_pool(&state).await?;
+    app_core::vocab_progress::record_answer(&pool, vocab_id, correct)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_exercise_config_cmd(state: State<'_, AppState>) -> Result<ExerciseConfigView, String> {
+    let pool = get_pool(&state).await?;
+    app_core::exercise_config::get_exercise_config(&pool)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Validate (min/max per key) and persist one exercise/IELTS config value into `settings`.
+#[tauri::command]
+async fn set_exercise_config_cmd(
+    state: State<'_, AppState>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let pool = get_pool(&state).await?;
+    app_core::exercise_config::set_exercise_config(&pool, &key, &value)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_ielts_config_cmd(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let band = if let Ok(pool) = get_pool(&state).await {
+        app_core::exercise_config::get_ielts_band(&pool).await.unwrap_or(7.0)
+    } else {
+        7.0
+    };
+    Ok(serde_json::json!({ "band_target": band, "min": 5.0, "max": 8.0 }))
+}
+
+/// Set the IELTS band target; clamped to 5.0-8.0 in 0.5 steps (max 8.0).
+#[tauri::command]
+async fn set_ielts_config_cmd(state: State<'_, AppState>, band_target: f64) -> Result<f64, String> {
+    let pool = get_pool(&state).await?;
+    app_core::exercise_config::set_ielts_band(&pool, band_target)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Generate a full IELTS test (reading: 3 passages/40 questions; listening: 4 sections/40 questions).
+#[tauri::command]
+async fn gen_ielts_test_cmd(
+    state: State<'_, AppState>,
+    skill: String,
+    band_target: f64,
+) -> Result<i32, String> {
+    let pool = get_pool(&state).await?;
+    app_core::exercise_gen::gen_ielts_test(&pool, &skill, band_target)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
 // --- 3. run(): build state synchronously, register single tray icon, windows & hotkey ---
 
 pub fn run() {
@@ -833,6 +918,46 @@ pub fn run() {
                 }
             });
 
+            // 6. Exercise engine scheduler: every 60s, generate a batch when due and the
+            //    previous batch is mostly completed (plan exercise-engine-v2).
+            let app_sched = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let st = app_sched.state::<AppState>();
+                    if let Some(pool) = st.pool.read().await.clone() {
+                        if let Err(e) = app_core::scheduler::tick_once(&pool).await {
+                            eprintln!("exercise scheduler tick failed: {e:#}");
+                        }
+                    }
+                }
+            });
+
+            // 7. Hourly notification: Windows toast when 2+ generations are still pending/incomplete.
+            let app_notif = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                loop {
+                    interval.tick().await;
+                    let st = app_notif.state::<AppState>();
+                    if let Some(pool) = st.pool.read().await.clone() {
+                        match app_core::scheduler::pending_incomplete_generations(&pool).await {
+                            Ok(n) if n >= 2 => {
+                                let _ = notify_rust::Notification::new()
+                                    .summary("Translation App — exercises waiting")
+                                    .body(&format!(
+                                        "{n} generated exercise batches are still incomplete. Open the dashboard to practice."
+                                    ))
+                                    .show();
+                            }
+                            Ok(_) => {}
+                            Err(e) => eprintln!("pending-batch notification check failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -869,6 +994,14 @@ pub fn run() {
             reviews_cmd,
             get_settings_cmd,
             save_settings_cmd,
+            get_vocab_progress_cmd,
+            get_all_vocab_progress_cmd,
+            record_answer_cmd,
+            get_exercise_config_cmd,
+            set_exercise_config_cmd,
+            get_ielts_config_cmd,
+            set_ielts_config_cmd,
+            gen_ielts_test_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running translation-app");

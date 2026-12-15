@@ -867,7 +867,67 @@ const state = {
   chat: null, difficulty: 'Dễ', quiz: { reading: {}, listening: {} }, readPane: 'passage',
   translation: { input: 'would you like', language: 'vi', index: null },
   dbReviews: null, dbReportIndex: null,
+  exerciseLevelFilter: 0, dbVocab: null, vocabProgressMap: null,
 };
+
+// --- DB-first helpers (exercise engine v2) ---
+// 1. Try the DB call first; only fall back to the demo producer when the DB
+//    is offline or the command is not implemented yet.
+async function dbOrDemo(dbPromise, demoFn) {
+  try { return await dbPromise; } catch { return demoFn(); }
+}
+
+// Remaining (incomplete) exercise count of one generated batch. Tolerates the
+// different field names the backend may return.
+function pendingRemaining(g) {
+  if (typeof g?.pending === 'number') return g.pending;
+  if (typeof g?.incomplete === 'number') return g.incomplete;
+  const total = Number(g?.total ?? g?.exercise_count ?? 0);
+  const done = Number(g?.done ?? g?.completed ?? g?.completed_count ?? 0);
+  return Math.max(0, total - done);
+}
+function generationTotal(g) {
+  return Number(g?.total ?? g?.exercise_count ?? pendingRemaining(g) ?? 0);
+}
+
+// Level badge (L1-L5) + points for a vocab row, merged from vocab_progress.
+function levelBadge(vocabId, progressMap) {
+  const p = progressMap?.get(vocabId) || {};
+  const level = p.level ?? 1;
+  const points = p.points ?? 0;
+  return `<span class="badge l${level}" data-level-vocab="${vocabId}" title="Cấp ${level} · ${points} điểm">L${level} · ${points}đ</span>`;
+}
+
+// DB vocab list with level badges (primary list in the vocabulary view).
+function dbWordList(rows, progressMap) {
+  if (!rows.length) return empty('Chưa có từ phù hợp.');
+  return `<ul class="list">${rows.map(v => `<li class="list-item word"><div><span class="list-label">${h(v.headword)}</span> ${levelBadge(v.id, progressMap)}
+      <span class="list-meta">${h(v.pos ?? '')} ${h(v.pronunciation ?? '')} · ${h(v.translation_vi ?? '')}</span>
+      <span class="list-meta">${h(v.definition_en ?? '')}</span></div>
+      <div class="row">${iconButton('volume_up', 'Phát âm ' + v.headword, 'speak-db', `data-text="${h(v.headword)}"`)}</div></li>`).join('')}</ul>`;
+}
+
+// 7. Record one answer for a vocab word and refresh its level badge in-place.
+async function recordAnswerForWord(wordText, correct) {
+  try {
+    const rows = await invoke("search_vocab_cmd", { q: wordText, topicId: null });
+    const row = rows.find(v => v.headword.toLowerCase() === wordText.toLowerCase()) || rows[0];
+    if (!row) return;
+    await invoke("record_answer_cmd", { vocabId: row.id, correct });
+    try {
+      const progress = await invoke("get_all_vocab_progress_cmd");
+      const p = (progress || []).find(x => (x.vocab_id ?? x.id) === row.id);
+      if (p) {
+        const badgeEl = document.querySelector(`[data-level-vocab="${row.id}"]`);
+        if (badgeEl) {
+          badgeEl.className = `badge l${p.level ?? 1}`;
+          badgeEl.textContent = `L${p.level ?? 1} · ${p.points ?? 0}đ`;
+          badgeEl.title = `Cấp ${p.level ?? 1} · ${p.points ?? 0} điểm`;
+        }
+      }
+    } catch { /* progress re-read unavailable */ }
+  } catch { /* DB offline or command not implemented yet */ }
+}
 
 function wordList(items, withActions = true) {
   if (!items.length) return empty('Chưa có từ phù hợp.');
@@ -892,6 +952,21 @@ function vocabularyItems() {
 async function overview() {
   let db = null;
   try { db = await invoke("dashboard_stats_cmd"); } catch { /* demo fallback */ }
+  // 1. DB-first "Từ mới lưu": latest vocab rows from the DB; demo only when DB offline.
+  const recentDb = await dbOrDemo(
+    invoke("search_vocab_cmd", { q: "", topicId: null }).then(rows => (rows || []).slice(-3).reverse()),
+    () => null
+  );
+  const progressMap = new Map(
+    (await dbOrDemo(invoke("get_all_vocab_progress_cmd"), () => []) || [])
+      .map(p => [p.vocab_id ?? p.id, p])
+  );
+  // 6. Pending alert banner when earlier generated batches still have incomplete exercises.
+  const pendingGens = await dbOrDemo(invoke("get_pending_generations_cmd"), () => []);
+  const incompleteCount = (pendingGens || []).reduce((a, g) => a + pendingRemaining(g), 0);
+  const pendingBanner = incompleteCount > 0
+    ? `<div class="banner" role="status" style="margin-bottom:14px"><span>Bạn có ${incompleteCount} bài tập chưa hoàn thành từ đợt trước</span>${button('Tiếp tục luyện', { to: 'practice', style: 'primary' })}</div>`
+    : '';
   const minutes = [12, 20, 17, 27, 13, 24, 0];
   const labels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
   const chart = `<div class="activity" role="img" aria-label="${minutes.map((x, i) => labels[i] + ' ' + x + ' phút').join(', ')}">
@@ -903,7 +978,7 @@ async function overview() {
     [db ? `${db.exercises_done} / ${db.exercises_pending}` : state.attempts.length, 'Bài đã làm', 'edit_note', 'mint'],
     [db ? Math.round(db.total_usage_sec / 60) + ' phút' : minutes.reduce((a, b) => a + b, 0) + ' phút', 'Thời gian học', 'bar_chart', 'warm'],
   ];
-  return header('Tổng quan', 'Tiến độ học của bạn trong 7 ngày qua.') + `<div class="stack">
+  return header('Tổng quan', 'Tiến độ học của bạn trong 7 ngày qua.') + pendingBanner + `<div class="stack">
     <section class="hero" aria-labelledby="hero-title">${sky()}<div class="hero-copy">
       ${badge('Gợi ý hôm nay')}<h2 class="hero-title" id="hero-title">Luyện nói theo tình huống</h2>
       <p>Gọi món bằng tiếng Anh trong một quán cà phê.</p>
@@ -913,26 +988,27 @@ async function overview() {
     <div class="grid split stack-at-tablet">
       <section class="pane"><div class="pane-head"><h2>Thời gian học</h2>${badge('7 ngày qua')}</div><p class="muted small">Số phút hoạt động mỗi ngày</p>${chart}</section>
       <section class="pane"><div class="pane-head"><h2>Từ mới lưu</h2>${button('Xem tất cả', { to: 'vocabulary', style: 'quiet' })}</div>
-      ${wordList(state.saved.slice(-3).reverse().map(i => dictionary[i]).filter(Boolean), false)}</section>
+      ${recentDb && recentDb.length ? dbWordList(recentDb, progressMap) : wordList(state.saved.slice(-3).reverse().map(i => dictionary[i]).filter(Boolean), false)}</section>
     </div></div>`;
 }
 
 async function vocabulary() {
-  let dbRows = [];
-  try { dbRows = await invoke("search_vocab_cmd", { q: state.query, topicId: null }); } catch { /* demo fallback */ }
-  const dbSection = dbRows.length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Từ vựng trong CSDL</h2><p class="small muted" role="status">${dbRows.length} từ</p></div>
-    <ul class="list">${dbRows.map(v => `<li class="list-item word"><div><span class="list-label">${h(v.headword)}</span>
-      <span class="list-meta">${h(v.pos ?? '')} ${h(v.pronunciation ?? '')} · ${h(v.translation_vi ?? '')}</span>
-      <span class="list-meta">${h(v.definition_en ?? '')}</span></div>
-      <div class="row">${iconButton('volume_up', 'Phát âm ' + v.headword, 'speak-db', `data-text="${h(v.headword)}"`)}</div></li>`).join('')}</ul></section>` : '';
+  // 1+4. DB is the primary list; the localStorage demo list is only a fallback
+  //    when the DB is offline. Level badges (L1-L5) + points come from vocab_progress.
+  const dbRows = await dbOrDemo(invoke("search_vocab_cmd", { q: "", topicId: null }), () => null);
+  const usingDb = Array.isArray(dbRows);
+  state.dbVocab = usingDb ? dbRows : null;
+  const progressRows = await dbOrDemo(invoke("get_all_vocab_progress_cmd"), () => []);
+  state.vocabProgressMap = new Map((progressRows || []).map(p => [p.vocab_id ?? p.id, p]));
+  const items = usingDb ? dbRows : vocabularyItems();
   return header('Từ vựng', 'Tra cứu và ôn lại từ đã lưu.', button('Dịch nhanh', { to: 'translate', symbol: 'translate' })) + `<div class="stack">
     <section class="pane stack compact">
       <div class="filters">
       <label class="field-label"><span>Tìm từ hoặc nghĩa</span><input class="field" id="word-query" type="search" value="${h(state.query)}" placeholder="Ví dụ: confident"></label>
-      <label class="field-label"><span>Chủ đề</span><select class="field" id="word-topic"><option value="">Tất cả chủ đề</option>${topics.map(x => `<option ${state.filter === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
-      </div><label class="row"><input type="checkbox" id="only-starred" ${state.onlyStarred ? 'checked' : ''}> Chỉ hiện từ đánh dấu</label>
-    </section><section class="pane"><div class="pane-head"><h2>Từ đã lưu</h2><p id="word-count" class="small muted" role="status">${vocabularyItems().length} từ</p></div>
-      <div id="word-results">${wordList(vocabularyItems())}</div></section>${dbSection}</div>`;
+      ${usingDb ? '' : `<label class="field-label"><span>Chủ đề</span><select class="field" id="word-topic"><option value="">Tất cả chủ đề</option>${topics.map(x => `<option ${state.filter === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>`}
+      </div>${usingDb ? '' : `<label class="row"><input type="checkbox" id="only-starred" ${state.onlyStarred ? 'checked' : ''}> Chỉ hiện từ đánh dấu</label>`}
+    </section><section class="pane"><div class="pane-head"><h2>${usingDb ? 'Từ vựng trong CSDL' : 'Từ đã lưu (bản mẫu — CSDL đang offline)'}</h2><p id="word-count" class="small muted" role="status">${items.length} từ</p></div>
+      <div id="word-results">${usingDb ? dbWordList(dbRows, state.vocabProgressMap) : wordList(items)}</div></section></div>`;
 }
 
 function topicDetail() {
@@ -952,18 +1028,30 @@ async function mindmap() {
 }
 
 async function practice() {
-  let dbExs = [];
-  try { dbExs = await invoke("exercises_cmd", { topicId: null }); } catch { /* demo fallback */ }
-  const dbSection = dbExs.length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Bài tập trong CSDL</h2>${badge(dbExs.length + ' bài')}</div>
-    <ul class="list">${dbExs.map(e => `<li class="list-item"><div><span class="list-label">${h(e.title)}</span> <span class="list-meta">${h(e.type)}</span></div>
-      ${button('Làm bài', { action: 'open-db-exercise', attr: `data-id="${e.id}"` })}</li>`).join('')}</ul></section>` : '';
-  return header('Bài tập', 'Chọn bài luyện từ vựng, ngữ pháp hoặc dịch câu.') + `<div class="grid cols-3">
+  // 1. DB-first exercise list; demo cards only when the DB is offline.
+  const dbExs = await dbOrDemo(invoke("exercises_cmd", { topicId: null }), () => null);
+  const usingDb = Array.isArray(dbExs);
+  // 3. Pending generated batches from the exercise cronjob.
+  const pendingGens = await dbOrDemo(invoke("get_pending_generations_cmd"), () => []);
+  const levelFilter = state.exerciseLevelFilter || 0;
+  const filterBar = `<div class="row" role="group" aria-label="Lọc bài tập theo cấp" style="margin-bottom:14px">
+    ${[0, 1, 2, 3].map(l => button(l === 0 ? 'Tất cả' : 'Cấp ' + l, { action: 'filter-level', attr: `data-level="${l}" aria-pressed="${levelFilter === l}"`, style: levelFilter === l ? 'primary' : 'quiet' })).join('')}
+  </div>`;
+  const pendingSection = (pendingGens || []).length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Đợt bài tập đã tạo</h2>${badge(pendingGens.length + ' đợt', 'pending')}</div>
+    <ul class="list">${pendingGens.map(g => `<li class="list-item"><div><span class="list-label">Đợt bài tập #${g.id ?? g.batch ?? '?'}</span>
+      <span class="list-meta">còn ${pendingRemaining(g)}/${generationTotal(g)} chưa hoàn thành</span></div>
+      ${pendingRemaining(g) > 0 ? badge('Chưa xong', 'pending') : badge('Xong', 'mint')}</li>`).join('')}</ul></section>` : '';
+  const demoCards = usingDb ? '' : `<div class="grid cols-3">
     ${exercises.map((item, i) => `<article class="pane item-card">
       ${tile(i === 2 ? 'translate' : 'edit_note', i === 1 ? 'mint' : '')}
-      <div class="row">${badge(item.type)}<span class="small muted">${h(item.topic)}</span></div>
+      <div class="row">${badge(item.type)} ${badge('Cấp ' + (i + 1), 'l' + Math.min(3, i + 1))}<span class="small muted">${h(item.topic)}</span></div>
       <h2>${h(item.title)}</h2><p class="small muted">${state.attempts.includes('exercise:' + i) ? 'Đã hoàn thành' : '1 câu · Khoảng 1 phút'}</p>
       ${button('Làm bài', { action: 'open-exercise', symbol: 'arrow_forward', attr: `data-index="${i}"`, style: 'primary' })}
-    </article>`).join('')}</div>` + dbSection;
+    </article>`).join('')}</div>`;
+  const dbSection = usingDb && dbExs.length ? `<section class="pane"><div class="pane-head"><h2>Bài tập trong CSDL</h2>${badge(dbExs.length + ' bài')}</div>
+    <ul class="list">${dbExs.filter(e => !levelFilter || (e.level ?? 1) === levelFilter).map(e => `<li class="list-item"><div><span class="list-label">${h(e.title)}</span> ${badge('Cấp ' + (e.level ?? 1), 'l' + Math.min(3, Math.max(1, e.level ?? 1)))} <span class="list-meta">${h(e.type)}</span></div>
+      ${button('Làm bài', { action: 'open-db-exercise', attr: `data-id="${e.id}"` })}</li>`).join('') || `<li class='muted'>Không có bài nào ở cấp này.</li>`}</ul></section>` : '';
+  return header('Bài tập', 'Chọn bài luyện từ vựng, ngữ pháp hoặc dịch câu.') + filterBar + (usingDb ? dbSection : demoCards) + pendingSection;
 }
 
 function exercise() {
@@ -980,10 +1068,24 @@ function exercise() {
 async function ielts() {
   let dbTests = [];
   try { dbTests = await invoke("ielts_tests_cmd", { skill: null }); } catch { /* demo fallback */ }
+  // 5. Current IELTS band target from DB config (default 7.0, max 8.0).
+  const ieltsCfg = await dbOrDemo(invoke("get_ielts_config_cmd"), () => null);
+  const bandTarget = Number(ieltsCfg?.band_target ?? ieltsCfg?.["ielts.band_target"] ?? 7.0);
+  const bands = [];
+  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
+  const bandBar = `<section class="pane stack compact" style="margin-bottom:14px">
+    <div class="pane-head"><h2>Band mục tiêu</h2>${badge('Band ' + bandTarget.toFixed(1))}</div>
+    <div class="row">
+      <label class="field-label"><span>Band IELTS</span><select class="field" id="ielts-band">${bands.map(b => `<option value="${b}" ${b === bandTarget ? 'selected' : ''}>${b.toFixed(1)}</option>`).join('')}</select></label>
+      <label class="field-label"><span>Kỹ năng</span><select class="field" id="ielts-skill"><option value="reading">Reading</option><option value="listening">Listening</option></select></label>
+      ${button('Tạo đề mới ở band này', { action: 'gen-ielts', symbol: 'auto_awesome', style: 'primary' })}
+    </div>
+    <p class="muted small" id="ielts-gen-msg" role="status"></p>
+  </section>`;
   const dbSection = dbTests.length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Đề trong CSDL</h2>${badge(dbTests.length + ' đề')}</div>
     <ul class="list">${dbTests.map(t => `<li class="list-item"><div><span class="list-label">${h(t.title)}</span> <span class="list-meta">${h(t.skill)} · ${t.duration_min} phút</span></div>
       ${button('Mở đề', { action: 'open-db-test', attr: `data-id="${t.id}"` })}</li>`).join('')}</ul></section>` : '';
-  return header('IELTS', 'Chọn kỹ năng để thử đề luyện IELTS Academic rút gọn.') + `<div class="grid cols-2">
+  return header('IELTS', 'Chọn kỹ năng để thử đề luyện IELTS Academic rút gọn.') + bandBar + `<div class="grid cols-2">
     ${[['reading', 'Reading', 'book_2', 'Đọc một đoạn văn và chọn câu trả lời.'], ['listening', 'Listening', 'headphones', 'Nghe đoạn giới thiệu và trả lời câu hỏi.']].map(([key, label, ic, detail]) => `
     <article class="pane item-card">${tile(ic, key === 'listening' ? 'mint' : '')}${badge('Đề mẫu · 3 câu')}
       <h2>${label}</h2><p class="muted">${detail}</p>
@@ -1060,18 +1162,20 @@ async function chat() {
 }
 
 async function reports() {
-  let dbReviews = [];
-  try { dbReviews = await invoke("reviews_cmd"); state.dbReviews = dbReviews; } catch { /* demo fallback */ }
-  const dbSection = dbReviews.length ? `<section class="pane" style="margin-top:14px"><div class="pane-head"><h2>Báo cáo trong CSDL</h2>${badge(dbReviews.length + ' phiên')}</div>
+  // 1. DB-first: reviews come from reviews_cmd; localStorage demo only when DB offline.
+  const dbReviews = await dbOrDemo(invoke("reviews_cmd"), () => null);
+  const usingDb = Array.isArray(dbReviews);
+  state.dbReviews = usingDb ? dbReviews : null;
+  const listSection = usingDb
+    ? `<section class="pane"><div class="pane-head"><h2>Báo cáo trong CSDL</h2>${badge(dbReviews.length + ' phiên')}</div>
     <ul class="list">${dbReviews.map((r, i) => `<li class="list-item"><div><span class="list-label">Session #${r.conversation_id}</span>
       <span class="list-meta">${h(r.difficulty ?? 'free')} · ${h((r.summary ?? '').slice(0, 60))}</span></div>
-      ${button('Xem chi tiết', { action: 'open-db-report', attr: `data-index="${i}"` })}</li>`).join('')}</ul></section>` : '';
-  return header('Báo cáo', 'Xem lại các phiên hội thoại và phần nhận xét.') + `<section class="pane">
-    <div class="pane-head"><h2>Lịch sử phiên</h2>${badge(state.reports.length + ' phiên')}</div>
+      ${button('Xem chi tiết', { action: 'open-db-report', attr: `data-index="${i}"` })}</li>`).join('') || `<li class='muted'>Chưa có phiên nào kết thúc.</li>`}</ul></section>`
+    : `<section class="pane"><div class="pane-head"><h2>Lịch sử phiên (bản mẫu — CSDL đang offline)</h2>${badge(state.reports.length + ' phiên')}</div>
     <ul class="list">${state.reports.map((rep, i) => `<li class="list-item"><div><span class="list-label">${h(rep.title)}</span>
       <span class="list-meta">${h(rep.date)} · ${h(rep.level)} · ${rep.logs.filter(([role]) => role === 'user').length} lượt trả lời</span></div>
-      ${button('Xem chi tiết', { action: 'open-report', attr: `data-index="${i}"` })}</li>`).join('')}</ul>
-  </section>` + dbSection;
+      ${button('Xem chi tiết', { action: 'open-report', attr: `data-index="${i}"` })}</li>`).join('')}</ul></section>`;
+  return header('Báo cáo', 'Xem lại các phiên hội thoại và phần nhận xét.') + listSection;
 }
 
 function reportView(current) {
@@ -1108,6 +1212,30 @@ async function settings() {
   const provider = s.chat_mode === 'ollama' ? 'ollama' : 'mistral';
   const model = s.mistral_model ?? state.settings.model;
   const hotkey = s.popup_hotkey ?? state.settings.hotkey;
+  // 2. Exercise engine config (interval / batch / level) + IELTS band target.
+  const exCfg = await dbOrDemo(invoke("get_exercise_config_cmd"), () => null);
+  const ieltsCfg = await dbOrDemo(invoke("get_ielts_config_cmd"), () => null);
+  const exVal = (key, dflt) => exCfg ? Number(exCfg[key] ?? exCfg['exercise.' + key] ?? dflt) : dflt;
+  const minInterval = exVal('min_interval_hours', 1);
+  const maxInterval = exVal('max_interval_hours', 24);
+  const intervalHours = Math.min(maxInterval, Math.max(minInterval, exVal('interval_hours', 4)));
+  const batchSize = Math.min(20, Math.max(3, exVal('batch_size', 5)));
+  const exLevel = Math.min(3, Math.max(1, exVal('level', 2)));
+  const bandTarget = Math.min(8.0, Number(ieltsCfg?.band_target ?? ieltsCfg?.['ielts.band_target'] ?? 7.0));
+  const bands = [];
+  for (let b = 5.0; b <= 8.0 + 1e-9; b += 0.5) bands.push(Math.round(b * 10) / 10);
+  const exerciseConfigSection = `<section class="pane stack" style="margin-top:14px"><h2>Tự động tạo bài tập</h2>
+    <form id="exercise-config-form" class="stack compact">
+     <label class="field-label"><span>Khoảng cách giữa các đợt (giờ, ${minInterval}-${maxInterval})</span><input class="field" type="number" name="interval_hours" min="${minInterval}" max="${maxInterval}" step="1" value="${intervalHours}" required></label>
+     <label class="field-label"><span>Số bài mỗi đợt (3-20)</span><input class="field" type="number" name="batch_size" min="3" max="20" step="1" value="${batchSize}" required></label>
+     <label class="field-label"><span>Cấp bài tập</span><select class="field" name="level">
+       ${[1, 2, 3].map(l => `<option value="${l}" ${exLevel === l ? 'selected' : ''}>Cấp ${l}</option>`).join('')}</select>
+       <span class="muted small">Cấp càng cao càng nhiều từ vựng</span></label>
+     <label class="field-label"><span>Band IELTS mục tiêu</span><select class="field" name="band_target">
+       ${bands.map(b => `<option value="${b}" ${b === bandTarget ? 'selected' : ''}>${b.toFixed(1)}</option>`).join('')}</select></label>
+     <div><button type="submit" class="btn primary">Lưu cấu hình bài tập</button></div>
+     <p class="muted small" id="exercise-config-msg" role="status"></p>
+    </form></section>`;
   const options = Object.entries(themes).map(([key, [name, ...colors]]) => `<button type="button" class="theme-card" data-action="theme" data-theme="${key}" aria-pressed="${state.theme === key}">
       <span class="swatches" aria-hidden="true">${colors.map(c => `<i style="--tone:${c}"></i>`).join('')}</span><span>${name}</span></button>`).join('');
   return header('Cài đặt', 'Tuỳ chỉnh giao diện và cấu hình trên thiết bị.') + `<div class="grid cols-2 stack-at-tablet">
@@ -1120,7 +1248,7 @@ async function settings() {
      <label class="field-label"><span>Model</span><input name="model" class="field" required maxlength="120" value="${h(model)}"></label>
      <label class="field-label"><span>Phím tắt popup Windows</span><input name="hotkey" class="field" required maxlength="60" value="${h(hotkey)}"></label>
      <div><button type="submit" class="btn primary">Lưu cấu hình</button></div>
-    </form><p class="muted small">Cấu hình được lưu vào cả bản mẫu và cơ sở dữ liệu ứng dụng.</p></section></div>`;
+    </form><p class="muted small">Cấu hình được lưu vào cả bản mẫu và cơ sở dữ liệu ứng dụng.</p></section></div>` + exerciseConfigSection;
 }
 
 function translate() {
@@ -1210,11 +1338,20 @@ function filterMenu(value) {
   if (emptyEl) emptyEl.hidden = links.some(link => !link.hidden);
 }
 function updateVocabulary() {
-  const items = vocabularyItems();
   const count = $('#word-count');
-  if (count) count.textContent = items.length + ' từ';
   const results = $('#word-results');
-  if (results) results.innerHTML = wordList(items);
+  if (!results) return;
+  // DB-first: filter the cached DB rows client-side; demo list only when DB offline.
+  if (Array.isArray(state.dbVocab)) {
+    const q = state.query.trim().toLocaleLowerCase('vi');
+    const rows = state.dbVocab.filter(v => !q || `${v.headword} ${v.translation_vi ?? ''}`.toLocaleLowerCase('vi').includes(q));
+    if (count) count.textContent = rows.length + ' từ';
+    results.innerHTML = dbWordList(rows, state.vocabProgressMap);
+    return;
+  }
+  const items = vocabularyItems();
+  if (count) count.textContent = items.length + ' từ';
+  results.innerHTML = wordList(items);
 }
 function speak(text, onError = () => toast('Trình duyệt này không phát được giọng đọc.')) {
   if (!('speechSynthesis' in window)) { onError(); return false; }
@@ -1368,6 +1505,23 @@ document.addEventListener('click', event => {
     case 'open-db-test':
       toast('Đề CSDL id ' + info.id + ' — mở trong IELTS.');
       break;
+    case 'filter-level':
+      state.exerciseLevelFilter = Number(info.level) || 0;
+      render();
+      break;
+    case 'gen-ielts': {
+      const bandTarget = Number($('#ielts-band')?.value || 7.0);
+      const skill = $('#ielts-skill')?.value || 'reading';
+      const msg = $('#ielts-gen-msg');
+      if (msg) msg.textContent = `Đang tạo đề ${skill} ở band ${bandTarget.toFixed(1)}…`;
+      invoke("gen_ielts_test_cmd", { skill, bandTarget })
+        .then((t) => {
+          if (msg) msg.textContent = 'Đã tạo đề mới: ' + (t?.title ?? 'xong') + '. Xem trong danh sách đề bên dưới.';
+          render();
+        })
+        .catch((e) => { if (msg) msg.textContent = 'Không tạo được đề: ' + e; });
+      break;
+    }
     case 'reading-pane': {
       state.readPane = info.pane;
       const grid = $('.reading-grid');
@@ -1444,6 +1598,11 @@ document.addEventListener('submit', event => {
         feedback.classList.toggle('mint', correct);
       }
       markAttempt('exercise:' + state.exercise);
+      // 7. Record the answer for each vocab word involved (updates SRS level badge).
+      for (const ans of e.answers) {
+        const word = dictionary.find(d => d.word.toLowerCase() === ans.toLowerCase());
+        if (word) void recordAnswerForWord(word.word, correct);
+      }
       break;
     }
     case 'test-form': {
@@ -1451,8 +1610,37 @@ document.addEventListener('submit', event => {
       const trial = state.quiz[kind];
       trial.score = tests[kind].questions.filter((q, i) => Number(data.get('q' + i)) === q[2]).length;
       markAttempt(kind);
+      // 7. Record answers for vocab words appearing in the test questions/options.
+      const words = new Set();
+      tests[kind].questions.forEach(([, options, key]) => {
+        [...options, options[key]].forEach(opt => {
+          const w = dictionary.find(d => d.word.toLowerCase() === String(opt).toLowerCase());
+          if (w) words.add(w.word);
+        });
+      });
+      words.forEach(w => void recordAnswerForWord(w, trial.score > 0));
       render();
       $('#test-form [role="status"]')?.scrollIntoView({ block: 'nearest' });
+      break;
+    }
+    case 'exercise-config-form': {
+      // 2. Persist each exercise-engine setting key via set_exercise_config_cmd.
+      const keys = {
+        interval_hours: 'exercise.interval_hours',
+        batch_size: 'exercise.batch_size',
+        level: 'exercise.level',
+        band_target: 'ielts.band_target',
+      };
+      const msg = $('#exercise-config-msg');
+      const saves = Object.entries(keys).map(([name, key]) =>
+        invoke("set_exercise_config_cmd", { key, value: Number(data.get(name)) }).then(() => null).catch(() => key)
+      );
+      Promise.all(saves).then(failed => {
+        if (msg) msg.textContent = failed.length
+          ? 'Một số mục chưa lưu được (CSDL offline): ' + failed.join(', ')
+          : 'Đã lưu cấu hình bài tập vào CSDL.';
+        if (!failed.length) toast('Đã lưu cấu hình bài tập.');
+      });
       break;
     }
     case 'chat-form': {

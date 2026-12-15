@@ -1,4 +1,4 @@
-/* createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe */
+/* createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe */
 
 /* ============================================================
    Lazy Learn design system — ported from docs/plan/lazy-learn-reference.html
@@ -334,6 +334,13 @@ ul.clean li:last-child { border-bottom: 0; }
 .badge.achieved { border-color: var(--mint); color: var(--mint); }
 .badge.skipped { border-color: var(--warm); color: var(--warm); }
 .badge.pending { border-color: var(--accent); color: var(--accent); }
+
+/* Exercise engine v2: vocab SRS level badges (L1-L5) and exercise level badges. */
+.badge.l1 { color: #ff9d9d; background: color-mix(in srgb, #ff9d9d 14%, var(--surface)); }
+.badge.l2 { color: var(--warm); background: color-mix(in srgb, var(--warm) 14%, var(--surface)); }
+.badge.l3 { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
+.badge.l4 { color: #6fc3ff; background: color-mix(in srgb, #6fc3ff 14%, var(--surface)); }
+.badge.l5 { color: var(--mint); background: color-mix(in srgb, var(--mint) 14%, var(--surface)); }
 
 #mindmap-canvas { width: 100%; height: 58vh; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
 

@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
 //! Data models shared across crates. Field names mirror the DB schema (migrations/0001_init.sql).
 
 use chrono::{DateTime, Utc};
@@ -127,6 +127,29 @@ pub struct IeltsTest {
     pub passage_text: Option<String>,
     pub parts: serde_json::Value,
     pub duration_min: i32,
+    pub band_score: Option<f64>,
+}
+
+/// Per-word spaced-repetition state (migration 0004 `vocab_progress` table).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct VocabProgress {
+    pub vocab_id: i32,
+    pub level: i32,
+    pub points: i32,
+    pub correct_count: i32,
+    pub wrong_count: i32,
+}
+
+/// One AI-generated batch of exercises (migration 0004 `exercise_generations` table).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ExerciseGeneration {
+    pub id: i32,
+    pub config: serde_json::Value,
+    pub exercise_ids: Vec<i32>,
+    pub status: String,
+    pub total_count: i32,
+    pub completed_count: i32,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
