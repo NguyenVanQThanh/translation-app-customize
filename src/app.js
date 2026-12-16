@@ -1744,9 +1744,11 @@ function translate() {
     <div class="popup-body">
       <form id="translate-form" class="stack compact">
         <label class="field-label"><span>Cụm từ tiếng Anh</span><textarea class="field" required maxlength="600" name="source" lang="en">${h(t.input)}</textarea></label>
-        <label class="field-label"><span>Chế độ</span><select class="field" name="language">
+        <label class="field-label"><span>Chế độ dịch</span><select class="field" name="language">
+          <option value="auto" ${!t.language || t.language === "auto" ? "selected" : ""}>Tự nhận diện (Auto)</option>
           <option value="vi" ${mode === "vi" ? "selected" : ""}>Anh → Việt</option>
-          <option value="en" ${mode === "en" ? "selected" : ""}>Anh → Anh</option>
+          <option value="en" ${mode === "en" ? "selected" : ""}>Anh → Anh (WordNet)</option>
+          <option value="vi-en" ${mode === "vi-en" ? "selected" : ""}>Việt → Anh</option>
         </select></label>
         <div><button type="submit" class="btn primary">Dịch</button></div>
       </form>
@@ -2525,7 +2527,12 @@ document.addEventListener("submit", async (event) => {
       // 1. Update result box in-place so form inputs/focus remain intact.
       const source = String(data.get("source") || "").trim();
       // W-A: fall back to state.lang so the mode default follows the settings language toggle.
-      const lang = String(data.get("language") || state.lang || "vi");
+      let lang = String(data.get("language") || state.lang || "vi");
+      // 2. Auto mode: detect Vietnamese diacritics -> VI->EN, otherwise EN->VI + EN-EN.
+      if (lang === "auto") {
+        const viChars = source.match(/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/gi);
+        lang = (viChars && viChars.length >= 2) || /[àáạảãâăèéêìíòóôơùúđ]/i.test(source) ? "vi-en" : "vi";
+      }
       const resEl = $("#translation-result");
       const actEl = $("#translation-actions");
       const speakBtn = $("#translate-speak-btn");
@@ -2534,8 +2541,12 @@ document.addEventListener("submit", async (event) => {
       if (actEl) actEl.hidden = true;
       if (speakBtn) speakBtn.dataset.text = source;
       try {
-        // 2. Run WordNet EN-EN and/or EN->VI translation via Tauri IPC.
-        if (lang === "en") {
+        // 3. Route by mode: en = WordNet EN-EN; vi = EN->VI (+EN-EN); vi-en = VI->EN.
+        if (lang === "vi-en") {
+          const r = await invoke("translate_text", { text: source, from: "vi", to: "en" });
+          const txt = r?.result_text || "Không dịch được.";
+          state.translation = { input: source, language: lang, result: txt, enEn: "", enVi: txt };
+        } else if (lang === "en") {
           const r = await invoke("lookup_word", { word: source });
           const txt = r?.result_text || "Không tìm thấy mục từ trong WordNet.";
           state.translation = { input: source, language: lang, result: txt, enEn: txt, enVi: "" };
