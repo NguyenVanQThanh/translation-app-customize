@@ -1,4 +1,4 @@
-// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Antigravity
 // UI routes, theme definitions, starfield backdrop, exercise type metadata, static exercise sessions, and pure DOM helpers.
 // W-A: every exercise `hint` is now a meaning-based { vi, en } object (what the word/answer MEANS, not the first letter).
 // Dynamic domain data (vocab, topics, DB exercises, IELTS tests, chat, reports, settings) comes from Postgres via Tauri IPC;
@@ -7,8 +7,6 @@
 export const routes = {
   overview: ['Tổng quan', 'dashboard'],
   vocabulary: ['Từ vựng', 'book_2'],
-
-  progress: ['Tiến trình', 'trending_up'],
   mindmap: ['Sơ đồ chủ đề', 'account_tree'],
   practice: ['Bài tập', 'edit_note'],
   exercise: ['Làm bài', 'edit_note', 'practice'],
@@ -240,15 +238,39 @@ export const $ = (selector, parent = document) => parent.querySelector(selector)
 export const $$ = (selector, parent = document) => [...parent.querySelectorAll(selector)];
 export const h = (text) =>
   String(text ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-export const icon = (name) => `<span class="icon" aria-hidden="true">${name}</span>`;
+const SVG_ICONS = {
+  panel_close: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M15 9l-3 3 3 3"/>',
+  menu_open: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M15 9l-3 3 3 3"/>',
+  panel_open: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M13 9l3 3-3 3"/>',
+  menu: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M13 9l3 3-3 3"/>',
+  trash: '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14ZM10 11v6M14 11v6"/>',
+  delete: '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14ZM10 11v6M14 11v6"/>',
+  trending_up: '<path d="m22 7-8.5 8.5-5-5L2 17"/><path d="M16 7h6v6"/>',
+  lightbulb: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6M10 22h4"/>',
+  psychology: '<path d="M9.5 2A4.5 4.5 0 0 0 5 6.5c0 .4.05.8.15 1.17A4.5 4.5 0 0 0 6 16.5V19a2 2 0 0 0 2 2h4v-3.5"/><path d="M14.5 2A4.5 4.5 0 0 1 19 6.5c0 .4-.05.8-.15 1.17A4.5 4.5 0 0 1 18 16.5V19a2 2 0 0 1-2 2h-4"/><path d="M12 2v15.5"/>',
+  schedule: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  timer: '<path d="M10 2h4M12 14l3-3"/><circle cx="12" cy="14" r="8"/>',
+  quiz: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5M12 16.5h.01"/>',
+  play_arrow: '<polygon points="7 5 19 12 7 19 7 5"/>',
+  replay: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  photo_camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/><circle cx="12" cy="13" r="3"/>',
+  check_circle: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 5-5"/>',
+  percent: '<line x1="19" y1="5" x2="5" y2="19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/>',
+  emoji_events: '<path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>',
+  auto_awesome: '<path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3ZM19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16ZM5 3l.7 1.8L7.5 5.5 5.7 6.2 5 8l-.7-1.8L2.5 5.5l1.8-.7L5 3Z"/>',
+};
+export const icon = (name) =>
+  Object.hasOwn(SVG_ICONS, name)
+    ? `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${SVG_ICONS[name]}</svg>`
+    : `<span class="icon" aria-hidden="true">${name}</span>`;
 export const button = (label, { to, action, attr = '', symbol = '', style = '' } = {}) => {
   const face = `${symbol ? icon(symbol) : ''}${h(label)}`;
   return to
     ? `<a class="btn ${style}" href="#${to}" ${attr}>${face}</a>`
     : `<button type="button" class="btn ${style}" data-action="${action}" ${attr}>${face}</button>`;
 };
-export const iconButton = (name, label, action, attr = '') =>
-  `<button class="btn icon-only quiet" type="button" title="${h(label)}" aria-label="${h(label)}" data-action="${action}" ${attr}>${icon(name)}</button>`;
+export const iconButton = (name, label, action, attr = '', extraClass = '') =>
+  `<button class="btn icon-only quiet${extraClass ? ' ' + extraClass : ''}" type="button" title="${h(label)}" aria-label="${h(label)}" data-action="${action}" ${attr}>${icon(name)}</button>`;
 export const tile = (name, tone = '') => `<span class="tile-icon ${tone}">${icon(name)}</span>`;
 export const badge = (value, variant = '') => `<span class="badge ${variant}">${h(value)}</span>`;
 export const header = (title, subtitle = '', right = '') =>

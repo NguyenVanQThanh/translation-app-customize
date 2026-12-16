@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Antigravity
 // Lazy Learn Dashboard SPA — full Lazy Learn UI & features backed 100% by PostgreSQL & Tauri IPC.
 // Routes: overview, vocabulary, mindmap, practice, exercise, ielts, reading, listening,
 //         chat, reports, report, settings, translate.
@@ -15,11 +15,6 @@ import {
   readStorage, writeStorage, toast, sky, confirmDialog,
 } from "./data.js";
 
-// 1. Override native window.confirm with the in-app styled dialog so all confirm()
-//    calls (delete vocab/topic/etc.) match the app UI instead of the browser default.
-const nativeConfirm = window.confirm.bind(window);
-window.confirm = (msg) => confirmDialog(String(msg), { title: "Xác nhận", okLabel: "OK", cancelLabel: "Huỷ" }).then(Boolean);
-
 const state = {
   route: "overview",
   theme: readStorage("theme", "galaxy"),
@@ -30,6 +25,7 @@ const state = {
   showTopicForms: false,
   query: "",
   vocabTopicId: null,
+  allVocab: [],
   dbVocab: [],
   dbTopics: [],
   dbLinks: [],
@@ -37,9 +33,9 @@ const state = {
   selectedTopicId: null,
   vocabProgressMap: new Map(),
   exerciseLevelFilter: 0,
-  // W1: word-progress screen (level filter + sort) and per-question AI hint cache for sessions.
+  // W1: unified vocabulary & SRS progress filters (level filter + sort) and per-question AI hint cache.
   progressLevel: 0,
-  progressSort: "level",
+  progressSort: "recent",
   activeExercise: null,
   session: null,
   attempts: readStorage("exercise_attempts", {}),
@@ -184,22 +180,25 @@ function levelBadge(vocabId, progressMap) {
   return `<span class="badge l${level}" data-level-vocab="${vocabId}" title="Cấp ${level} · ${points} điểm">L${level} · ${points}đ</span>`;
 }
 
-function dbWordList(rows, progressMap, { withStar = false, withDelete = false } = {}) {
+function dbWordList(rows, progressMap, { withStar = false, withDelete = false, withProgressMeta = false } = {}) {
   if (!rows.length) return empty("Chưa có từ vựng nào phù hợp.");
   return `<ul class="list">${rows
     .map((v) => {
       const starred = state.starredIds.includes(v.id);
       const metaParts = [v.pos, v.pronunciation, v.translation_vi].filter(Boolean);
+      const p = progressMap?.get(v.id) || { correct_count: 0, wrong_count: 0, last_reviewed: null };
+      const last = p.last_reviewed ? new Date(p.last_reviewed).toLocaleString("vi-VN") : "Chưa ôn lần nào";
       return `<li class="list-item word">
         <div>
           <span class="list-label">${h(v.headword)} ${levelBadge(v.id, progressMap)}</span>
           ${metaParts.length ? `<span class="list-meta">${h(metaParts.join(" · "))}</span>` : ""}
           ${v.definition_en ? `<span class="list-meta">${h(v.definition_en)}</span>` : ""}
+          ${withProgressMeta ? `<span class="list-meta">Đúng: <b>${p.correct_count ?? 0}</b> · Sai: <b>${p.wrong_count ?? 0}</b> · Lần ôn cuối: ${h(last)}</span>` : ""}
         </div>
         <div class="row">
           ${iconButton("volume_up", "Phát âm " + v.headword, "speak-db", `data-text="${h(v.headword)}"`)}
           ${withStar ? iconButton("star", starred ? "Bỏ đánh dấu" : "Đánh dấu từ", "star-vocab", `data-id="${v.id}" aria-pressed="${starred}"`) : ""}
-          ${withDelete ? iconButton("delete", "Xóa " + v.headword, "delete-vocab", `data-id="${v.id}" data-word="${h(v.headword)}"`) : ""}
+          ${withDelete ? iconButton("trash", "Xóa từ " + v.headword, "delete-vocab", `data-id="${v.id}" data-word="${h(v.headword)}"`, "danger-ghost") : ""}
         </div>
       </li>`;
     })
@@ -302,24 +301,101 @@ async function overview() {
     </div></div>`;
 }
 
-// --- 2. Vocabulary ---
-function filteredVocabRows(rows) {
-  return state.onlyStarred ? (rows || []).filter((v) => state.starredIds.includes(v.id)) : (rows || []);
+// --- 2. Vocabulary & SRS Progress ---
+
+/** Build the 3-card SRS progress summary strip from the full vocabulary list.
+ * 1. Tally total words, per-level counts (L1-L5), and sum of levels.
+ * 2. Compute average level and return the 3-column summary HTML.
+ */
+function buildVocabSummaryHtml(allRows, progressMap) {
+  // 1. Aggregate level distribution across all saved words.
+  const total = (allRows || []).length;
+  const perLevel = [0, 0, 0, 0, 0, 0];
+  let levelSum = 0;
+  for (const v of allRows || []) {
+    const rawLevel = progressMap?.get(v.id)?.level ?? 1;
+    const l = Math.min(5, Math.max(1, Number(rawLevel) || 1));
+    perLevel[l]++;
+    levelSum += l;
+  }
+  // 2. Render summary stat cards.
+  const avgLevel = total ? (levelSum / total).toFixed(1) : "0.0";
+  return `<div class="grid cols-3 dashboard-stats" style="margin-bottom:16px">
+    <div class="pane stat">${tile("book_2", "")}<div><p>Tổng số từ</p><strong>${total}</strong></div></div>
+    <div class="pane stat">${tile("trending_up", "mint")}<div><p>Cấp trung bình</p><strong>L${avgLevel}</strong></div></div>
+    <div class="pane stat"><div><p>Số từ theo cấp</p><div class="row" style="flex-wrap:wrap;gap:6px">${[1, 2, 3, 4, 5].map((l) => badge(`L${l}: ${perLevel[l]}`, "l" + l)).join("")}</div></div></div>
+  </div>`;
 }
 
+/** Apply starred filter, SRS level filter, and sort order to vocabulary rows.
+ * 1. Filter by `state.onlyStarred` when active.
+ * 2. Filter by `state.progressLevel` (1..5) using `state.vocabProgressMap`.
+ * 3. Sort by `state.progressSort` (`level` | `points` | `recent`).
+ */
+function filteredVocabRows(rows) {
+  // 1. Starred filter.
+  let list = state.onlyStarred ? (rows || []).filter((v) => state.starredIds.includes(v.id)) : (rows || []).slice();
+  // 2. SRS level filter.
+  const level = Number(state.progressLevel) || 0;
+  if (level > 0) {
+    list = list.filter((v) => {
+      const l = Math.min(5, Math.max(1, Number(state.vocabProgressMap.get(v.id)?.level) || 1));
+      return l === level;
+    });
+  }
+  // 3. Sort order (`recent` preserves DB order).
+  const sort = state.progressSort || "recent";
+  if (sort === "points") {
+    list.sort((a, b) => {
+      const pa = state.vocabProgressMap.get(a.id) || {};
+      const pb = state.vocabProgressMap.get(b.id) || {};
+      return (Number(pb.points) || 0) - (Number(pa.points) || 0) || (Number(pb.level) || 1) - (Number(pa.level) || 1);
+    });
+  } else if (sort === "level") {
+    list.sort((a, b) => {
+      const pa = state.vocabProgressMap.get(a.id) || {};
+      const pb = state.vocabProgressMap.get(b.id) || {};
+      return (Number(pb.level) || 1) - (Number(pa.level) || 1) || (Number(pb.points) || 0) - (Number(pa.points) || 0);
+    });
+  }
+  return list;
+}
+
+/** Render the unified Vocabulary & SRS Progress screen.
+ * 1. Load topics, full vocabulary list (for summary), filtered query rows, and SRS progress map.
+ * 2. Build the 3-card summary strip and filter/sort/add-word controls.
+ * 3. Render the filtered word list with SRS badges, review counts, and action buttons.
+ */
 async function vocabulary() {
-  if (!(await checkDbStatus())) return header("Từ vựng", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
-  const [[topics], rows, progressRows] = await Promise.all([
+  if (!(await checkDbStatus())) return header("Từ vựng & Tiến trình", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  // 1. Load topics, full vocab list, active query rows, and SRS progress.
+  const hasFilter = Boolean(state.query || state.vocabTopicId);
+  const [[topics], allRows, progressRows] = await Promise.all([
     invoke("topics_cmd"),
-    invoke("search_vocab_cmd", { q: state.query, topicId: state.vocabTopicId }),
+    invoke("search_vocab_cmd", { q: "", topicId: null }),
     invoke("get_all_vocab_progress_cmd").catch(() => []),
   ]);
+  const rows = hasFilter
+    ? await invoke("search_vocab_cmd", { q: state.query, topicId: state.vocabTopicId })
+    : allRows;
   state.dbTopics = topics || [];
+  state.allVocab = allRows || [];
   state.dbVocab = rows || [];
   state.vocabProgressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
-  const visible = filteredVocabRows(state.dbVocab);
 
-  return header("Từ vựng", "Tra cứu và ôn lại từ đã lưu.", button("Dịch nhanh", { to: "translate", symbol: "translate" })) + `<div class="stack">
+  // 2. Build summary strip and filter controls.
+  const summaryHtml = buildVocabSummaryHtml(state.allVocab, state.vocabProgressMap);
+  const visible = filteredVocabRows(state.dbVocab);
+  const level = Number(state.progressLevel) || 0;
+  const sort = state.progressSort || "recent";
+  const countText = visible.length === state.allVocab.length
+    ? `${visible.length} từ`
+    : `${visible.length}/${state.allVocab.length} từ`;
+
+  // 3. Render unified Vocabulary & Progress page.
+  return header("Từ vựng & Tiến trình", "Tra cứu, quản lý từ đã lưu và theo dõi cấp độ ôn tập (L1–L5).", button("Dịch nhanh", { to: "translate", symbol: "translate" })) +
+    `<div id="vocab-summary">${summaryHtml}</div>` +
+    `<div class="stack">
     <section class="pane stack compact">
       <div class="filters">
         <label class="field-label"><span>Tìm từ hoặc nghĩa</span><input class="field" id="word-query" type="search" value="${h(state.query)}" placeholder="Ví dụ: compatible"></label>
@@ -327,6 +403,16 @@ async function vocabulary() {
           <option value="">Tất cả chủ đề</option>
           ${state.dbTopics.map((t) => `<option value="${t.id}" ${state.vocabTopicId === t.id ? "selected" : ""}>${h(t.icon ? t.icon + " " : "")}${h(t.name)}</option>`).join("")}
         </select></label>
+      </div>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
+        <div class="row" role="group" aria-label="Lọc theo cấp" style="flex-wrap:wrap;gap:6px">
+          ${[0, 1, 2, 3, 4, 5].map((l) => button(l === 0 ? "Tất cả" : "L" + l, { action: "progress-filter-level", attr: `data-level="${l}" aria-pressed="${level === l}"`, style: (level === l ? "primary" : "quiet") + " small" })).join("")}
+        </div>
+        <div class="row" role="group" aria-label="Sắp xếp" style="flex-wrap:wrap;gap:6px">
+          ${button("Mới lưu", { action: "progress-sort", attr: `data-sort="recent" aria-pressed="${sort === "recent"}"`, style: (sort === "recent" ? "primary" : "quiet") + " small" })}
+          ${button("Cấp độ", { action: "progress-sort", attr: `data-sort="level" aria-pressed="${sort === "level"}"`, style: (sort === "level" ? "primary" : "quiet") + " small" })}
+          ${button("Điểm", { action: "progress-sort", attr: `data-sort="points" aria-pressed="${sort === "points"}"`, style: (sort === "points" ? "primary" : "quiet") + " small" })}
+        </div>
       </div>
       <div class="pane-head" style="margin-bottom:0">
         <label class="row"><input type="checkbox" id="only-starred" ${state.onlyStarred ? "checked" : ""}> Chỉ hiện từ đánh dấu</label>
@@ -349,98 +435,38 @@ async function vocabulary() {
       </form>
     </section>
     <section class="pane">
-      <div class="pane-head"><h2>Từ vựng trong CSDL</h2><p id="word-count" class="small muted" role="status">${visible.length} từ</p></div>
-      <div id="word-results">${dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true })}</div>
+      <div class="pane-head"><h2>Từ vựng trong CSDL</h2><p id="word-count" class="small muted" role="status">${countText}</p></div>
+      <div id="word-results">${dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true, withProgressMeta: true })}</div>
     </section>
   </div>`;
 }
 
-async function refreshVocabResults() {
+/** Refresh vocabulary results (and optionally summary stats) in place without losing input focus.
+ * 1. Query backend for active search/topic filters and update `state.allVocab` + `#vocab-summary` when requested.
+ * 2. Apply client-side starred, level, and sort filters via `filteredVocabRows`.
+ * 3. Patch `#word-count` and `#word-results` in place.
+ */
+async function refreshVocabResults({ reloadAll = false } = {}) {
+  // 1. Fetch filtered rows (and full list for summary if needed).
   const rows = await invoke("search_vocab_cmd", { q: state.query, topicId: state.vocabTopicId });
   state.dbVocab = rows || [];
-  const visible = filteredVocabRows(state.dbVocab);
-  const count = $("#word-count");
-  if (count) count.textContent = `${visible.length} từ`;
-  const res = $("#word-results");
-  if (res) res.innerHTML = dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true });
-}
-
-// --- 2b. Word Progress ("Tiến trình từ vựng") ---
-
-/** W1: merge the vocab list with SRS progress rows and render the progress screen.
- * 1. Load all vocab words + all progress rows; words without a progress row default to L1/0đ.
- * 2. Summary stats: total words, count per level L1-L5, average level.
- * 3. Level filter buttons (Tất cả/L1-L5) and sort by level or points; render the word list.
- */
-async function progress() {
-  if (!(await checkDbStatus())) return header("Tiến trình từ vựng", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
-  const [rows, progressRows] = await Promise.all([
-    invoke("search_vocab_cmd", { q: "", topicId: null }),
-    invoke("get_all_vocab_progress_cmd").catch(() => []),
-  ]);
-  const progressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
-  state.vocabProgressMap = progressMap;
-  const merged = (rows || []).map((v) => ({
-    v,
-    p: progressMap.get(v.id) || { level: 1, points: 0, correct_count: 0, wrong_count: 0, last_reviewed: null },
-  }));
-
-  // 2. Summary: total, per-level counts, average level.
-  const total = merged.length;
-  const perLevel = [0, 0, 0, 0, 0, 0];
-  let levelSum = 0;
-  for (const { p } of merged) {
-    const l = Math.min(5, Math.max(1, Number(p.level) || 1));
-    perLevel[l]++;
-    levelSum += l;
+  if (reloadAll || (!state.query && !state.vocabTopicId)) {
+    state.allVocab = (!state.query && !state.vocabTopicId)
+      ? state.dbVocab
+      : await invoke("search_vocab_cmd", { q: "", topicId: null });
+    const summaryEl = $("#vocab-summary");
+    if (summaryEl) summaryEl.innerHTML = buildVocabSummaryHtml(state.allVocab, state.vocabProgressMap);
   }
-  const avgLevel = total ? (levelSum / total).toFixed(1) : "0.0";
-  const summary = `<div class="grid cols-3 dashboard-stats" style="margin-bottom:16px">
-    <div class="pane stat">${tile("book_2", "")}<div><p>Tổng số từ</p><strong>${total}</strong></div></div>
-    <div class="pane stat">${tile("trending_up", "mint")}<div><p>Cấp trung bình</p><strong>L${avgLevel}</strong></div></div>
-    <div class="pane stat"><div><p>Số từ theo cấp</p><div class="row" style="flex-wrap:wrap;gap:6px">${[1, 2, 3, 4, 5].map((l) => badge(`L${l}: ${perLevel[l]}`, "l" + l)).join("")}</div></div></div>
-  </div>`;
-
-  // 3. Level filter + sort controls.
-  const level = state.progressLevel || 0;
-  const sort = state.progressSort || "level";
-  const filterBar = `<div class="row" role="group" aria-label="Lọc theo cấp" style="margin-bottom:8px">
-    ${[0, 1, 2, 3, 4, 5].map((l) => button(l === 0 ? "Tất cả" : "L" + l, { action: "progress-filter-level", attr: `data-level="${l}" aria-pressed="${level === l}"`, style: level === l ? "primary" : "quiet" })).join("")}
-  </div>
-  <div class="row" role="group" aria-label="Sắp xếp" style="margin-bottom:14px">
-    ${button("Sắp xếp: Cấp", { action: "progress-sort", attr: `data-sort="level" aria-pressed="${sort === "level"}"`, style: sort === "level" ? "primary" : "quiet" })}
-    ${button("Sắp xếp: Điểm", { action: "progress-sort", attr: `data-sort="points" aria-pressed="${sort === "points"}"`, style: sort === "points" ? "primary" : "quiet" })}
-  </div>`;
-
-  let shown = level ? merged.filter(({ p }) => (Number(p.level) || 1) === level) : merged.slice();
-  shown.sort((a, b) =>
-    sort === "points"
-      ? (Number(b.p.points) || 0) - (Number(a.p.points) || 0)
-      : (Number(b.p.level) || 1) - (Number(a.p.level) || 1) || (Number(b.p.points) || 0) - (Number(a.p.points) || 0)
-  );
-
-  const list = shown.length
-    ? `<ul class="list">${shown
-        .map(({ v, p }) => {
-          const lvl = Math.min(5, Math.max(1, Number(p.level) || 1));
-          const last = p.last_reviewed ? new Date(p.last_reviewed).toLocaleString("vi-VN") : "Chưa ôn lần nào";
-          const metaParts = [v.pos, v.translation_vi].filter(Boolean);
-          return `<li class="list-item word">
-            <div>
-              <span class="list-label">${h(v.headword)} ${badge(`L${lvl} · ${p.points ?? 0}đ`, "l" + lvl)}</span>
-              ${metaParts.length ? `<span class="list-meta">${h(metaParts.join(" · "))}</span>` : ""}
-              <span class="list-meta">Đúng: <b>${p.correct_count ?? 0}</b> · Sai: <b>${p.wrong_count ?? 0}</b> · Lần ôn cuối: ${h(last)}</span>
-            </div>
-          </li>`;
-        })
-        .join("")}</ul>`
-    : empty("Không có từ nào phù hợp bộ lọc.");
-
-  return header("Tiến trình từ vựng", "Cấp độ (L1-L5), điểm và lịch sử ôn của từng từ — nguồn sự thật thay cho XP.") + summary + `<section class="pane">
-    <div class="pane-head"><h2>Tất cả từ vựng</h2><p class="small muted" role="status">${shown.length}/${total} từ</p></div>
-    ${filterBar}
-    ${list}
-  </section>`;
+  // 2. Apply client-side filters and sort.
+  const visible = filteredVocabRows(state.dbVocab);
+  // 3. Patch count and list in place.
+  const totalCount = state.allVocab.length || state.dbVocab.length;
+  const count = $("#word-count");
+  if (count) {
+    count.textContent = visible.length === totalCount ? `${visible.length} từ` : `${visible.length}/${totalCount} từ`;
+  }
+  const res = $("#word-results");
+  if (res) res.innerHTML = dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true, withProgressMeta: true });
 }
 
 // --- 3. Mindmap (Lazy Learn CSS Tree + PostgreSQL Topics/Links) ---
@@ -1382,7 +1408,7 @@ async function ielts() {
   return header("IELTS", "Chọn kỹ năng để luyện đề IELTS Academic Reading & Listening.") + `
     <section class="pane stack compact" style="margin-bottom:16px">
       <div class="pane-head"><h2>Band mục tiêu</h2>${badge("Band " + bandTarget.toFixed(1))}</div>
-      <div class="row">
+      <div class="row align-end">
         <label class="field-label"><span>Band IELTS</span><select class="field" id="ielts-band">${bands.map((b) => `<option value="${b}" ${b === bandTarget ? "selected" : ""}>${b.toFixed(1)}</option>`).join("")}</select></label>
         <label class="field-label"><span>Kỹ năng</span><select class="field" id="ielts-skill"><option value="reading">Reading</option><option value="listening">Listening</option></select></label>
         ${button("Tạo đề mới ở band này", { action: "gen-ielts", symbol: "auto_awesome", style: "primary" })}
@@ -1770,7 +1796,6 @@ function translate() {
 const views = {
   overview,
   vocabulary,
-  progress,
   mindmap,
   practice,
   exercise,
@@ -1789,7 +1814,8 @@ const menu = $("#menu");
 
 async function render(focusHeading = false) {
   if (!main) return;
-  const requested = location.hash.slice(1);
+  const rawHash = location.hash.slice(1);
+  const requested = rawHash === "progress" ? "vocabulary" : rawHash;
   state.route = Object.hasOwn(views, requested) ? requested : "overview";
   // Leaving the exercise view stops the session countdown.
   if (state.route !== "exercise") clearSessionTimer();
@@ -1834,7 +1860,7 @@ function navLink(route, shortLabel) {
 function initShell() {
   if (!$("#nav")) return;
   $("#nav").innerHTML = [
-    ["Không gian học", ["overview", "vocabulary", "progress", "mindmap", "practice", "ielts"]],
+    ["Không gian học", ["overview", "vocabulary", "mindmap", "practice", "ielts"]],
     ["Hội thoại", ["chat", "reports"]],
   ]
     .map(([title, keys]) => `<div class="nav-group"><div class="nav-caption">${title}</div>${keys.map((k) => navLink(k)).join("")}</div>`)
@@ -1849,6 +1875,8 @@ function initShell() {
   $("#search-trigger").innerHTML = icon("search") + '<span class="search-label">Tìm màn hình</span><kbd class="kbd">Ctrl K</kbd>';
   $("#translate-trigger").innerHTML = icon("translate") + "<span>Dịch nhanh</span>";
   $("#close-menu").innerHTML = icon("close");
+  const toggleBtn = $("#sidebar-toggle");
+  if (toggleBtn) toggleBtn.innerHTML = icon("panel_close");
   $("#search-results").innerHTML = Object.keys(routes).filter((key) => !routes[key][2]).map((k) => navLink(k)).join("");
 }
 
@@ -1921,10 +1949,14 @@ document.addEventListener("click", async (event) => {
       break;
     case "toggle-sidebar": {
       const shell = document.querySelector(".shell");
-      shell?.classList.toggle("collapsed");
-      // Swap the icon: menu_open (expanded) <-> menu (collapsed).
-      const ic = document.querySelector("#sidebar-toggle .icon");
-      if (ic) ic.textContent = shell?.classList.contains("collapsed") ? "menu" : "menu_open";
+      const collapsed = shell?.classList.toggle("collapsed");
+      const btn = document.getElementById("sidebar-toggle");
+      if (btn) {
+        btn.innerHTML = icon(collapsed ? "panel_open" : "panel_close");
+        const lbl = collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên";
+        btn.title = lbl;
+        btn.setAttribute("aria-label", lbl);
+      }
       break;
     }
     case "close-menu":
@@ -1950,9 +1982,16 @@ document.addEventListener("click", async (event) => {
       break;
     }
     case "delete-vocab": {
-      if (!confirm(`Xóa từ "${info.word}" khỏi danh sách?`)) break;
+      const ok = await confirmDialog(`Xóa từ "${info.word}" khỏi danh sách từ vựng?`, {
+        title: "Xóa từ vựng",
+        okLabel: "Xóa",
+        cancelLabel: "Huỷ",
+        danger: true,
+      });
+      if (!ok) break;
       await invoke("delete_vocab_cmd", { vocabId: Number(info.id) });
-      void refreshVocabResults();
+      state.vocabProgressMap.delete(Number(info.id));
+      await refreshVocabResults({ reloadAll: true });
       toast("Đã xóa từ.");
       break;
     }
@@ -1979,7 +2018,13 @@ document.addEventListener("click", async (event) => {
       go("vocabulary");
       break;
     case "delete-topic": {
-      if (!confirm(`Xóa chủ đề "${info.name}" (${info.count} từ liên kết)?`)) break;
+      const ok = await confirmDialog(`Xóa chủ đề "${info.name}" (${info.count} từ liên kết)?`, {
+        title: "Xóa chủ đề",
+        okLabel: "Xóa",
+        cancelLabel: "Huỷ",
+        danger: true,
+      });
+      if (!ok) break;
       await invoke("delete_topic_cmd", { id: Number(info.id) });
       state.selectedTopicId = null;
       void render();
@@ -2140,15 +2185,29 @@ document.addEventListener("click", async (event) => {
       break;
     }
 
-    case "progress-filter-level":
+    case "progress-filter-level": {
       state.progressLevel = Number(info.level) || 0;
-      void render();
+      $$('[data-action="progress-filter-level"]').forEach((btn) => {
+        const active = Number(btn.dataset.level) === state.progressLevel;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.classList.toggle("primary", active);
+        btn.classList.toggle("quiet", !active);
+      });
+      void refreshVocabResults();
       break;
+    }
 
-    case "progress-sort":
-      state.progressSort = info.sort === "points" ? "points" : "level";
-      void render();
+    case "progress-sort": {
+      state.progressSort = ["recent", "level", "points"].includes(info.sort) ? info.sort : "recent";
+      $$('[data-action="progress-sort"]').forEach((btn) => {
+        const active = btn.dataset.sort === state.progressSort;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.classList.toggle("primary", active);
+        btn.classList.toggle("quiet", !active);
+      });
+      void refreshVocabResults();
       break;
+    }
     case "restart-session":
       restartExerciseSession();
       break;
