@@ -33,6 +33,7 @@ MEMORY_BRAIN_BRANCH=translation-app-customize bash scripts/memory-pull.sh
 1. Update in-repo state in `MEMORY.md` (Current state, Checkpoints, Decisions log).
 2. Add dated note in `memory-bank/memories/YYYY-MM-DD-<topic>.md` and register it in `memory-bank/INDEX.md` (and `memory-bank/sketches/translation-app-customize.md` if project structure changed).
 3. Keep `memory-bank/INDEX.md` with consistent LF line endings so SHA-256 hashes match across Windows and Linux/macOS.
+4. **Checkpoint at every milestone (not only at session end)**: after finishing each part/task/phase, immediately (a) append a checkpoint line to `MEMORY.md`, (b) write/register the dated memory note, (c) push via `scripts/memory-push.sh` and commit the refreshed `.vibe/harness/memory-security.toml` + `MEMORY.md`. This makes every finished unit resumable if the session is interrupted.
 
 ## 4. Push & Update Integrity Key
 

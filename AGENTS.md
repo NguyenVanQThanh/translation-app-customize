@@ -35,6 +35,11 @@ The full **pstack** harness source lives at `.claude/pstack/` (vendored from
   - Vibe CLI (API-key sessions): `.vibe/harness/model-routing.md`.
   - Antigravity: `.agents/rules/model-routing.md`.
 - **Memory bank**: `memory-bank/` is an independent gitignored repository (no Git submodule), synced on branch `translation-app-customize` via `scripts/memory-pull.sh` and `scripts/memory-push.sh`.
+- **Checkpoint workflow (mandatory)**: after finishing each part/task/phase (not only at session end):
+  1. Append a dated checkpoint line to `MEMORY.md` (format: `- [x] YYYY-MM-DD HH:MM UTC — <what was done> — next step — by <agent>`).
+  2. Write a dated note in `memory-bank/memories/YYYY-MM-DD-<topic>.md` and register it in `memory-bank/INDEX.md`.
+  3. Run `MEMORY_BRAIN_BRANCH=translation-app-customize bash scripts/memory-push.sh`, then commit the updated `MEMORY.md` + `.vibe/harness/memory-security.toml` (new `index_sha256`) in the main repo.
+  This keeps memory-bank in sync at every milestone, so an interrupted session is always resumable from the latest checkpoint.
 
 ## Hard rules
 

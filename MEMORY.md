@@ -7,6 +7,7 @@ for cross-app, multi-user, temporal-graph needs).
 
 Rules:
 - Every agent session updates this file at phase changes and before ending.
+- **Checkpoint at every finished part** (not just session end): append a checkpoint line here, write a dated note in `memory-bank/memories/`, register it in `memory-bank/INDEX.md`, then `memory-push.sh` and commit the updated `MEMORY.md` + `.vibe/harness/memory-security.toml`.
 - Keep entries short; link to files, don't paste code.
 - Checkpoints are resumable: a new session can pick up from the latest one.
 - **Two-layer memory**: this file = checkpoints/project map (human-readable,
