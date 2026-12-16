@@ -284,6 +284,29 @@ export function toast(message) {
   }, 3200);
 }
 
+/// Custom in-app confirm dialog (replaces native window.confirm so it matches the app UI).
+/// Returns a Promise<boolean>: true = OK, false = Cancel / overlay click / Escape.
+export function confirmDialog(message, { title = "Xác nhận", okLabel = "OK", cancelLabel = "Huỷ", danger = false } = {}) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "confirm-overlay";
+    overlay.innerHTML = `<div class="confirm-dialog" role="alertdialog" aria-modal="true" aria-label="${h(title)}">
+      <h2>${h(title)}</h2><p>${h(message)}</p>
+      <div class="row">
+        <button type="button" class="btn" data-cancel>${h(cancelLabel)}</button>
+        <button type="button" class="btn ${danger ? "danger" : "primary"}" data-ok>${h(okLabel)}</button>
+      </div></div>`;
+    document.body.appendChild(overlay);
+    const done = (val) => { overlay.remove(); document.removeEventListener("keydown", onKey, true); resolve(val); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(false); } };
+    overlay.querySelector("[data-ok]").addEventListener("click", () => done(true));
+    overlay.querySelector("[data-cancel]").addEventListener("click", () => done(false));
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) done(false); });
+    document.addEventListener("keydown", onKey, true);
+    overlay.querySelector("[data-ok]").focus();
+  });
+}
+
 export function sky() {
   const specks = stars.map(([x, y, s]) => `<i class="${s >= 9 ? 'sky-spark' : 'sky-dot'}" style="--x:${x}%;--y:${y}%;--s:${s}px"></i>`).join('');
   return `<div class="sky" aria-hidden="true"><i class="moon"></i><i class="planet"></i><i class="orbit"></i>${specks}</div>`;

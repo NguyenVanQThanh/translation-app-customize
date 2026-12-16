@@ -114,9 +114,18 @@ small,.small{font-size:.875rem}
 .shell.collapsed .nav-link{justify-content:center;padding:7px}
 .shell.collapsed .brand{justify-content:center}
 /* Keep the sidebar toggle visible and its icon rendered when collapsed (html2canvas-safe) */
-#sidebar-toggle .icon{display:inline-grid}
+#sidebar-toggle{flex:none}
+#sidebar-toggle .icon{display:inline-grid !important;width:20px;height:20px;font-family:"Material Symbols Rounded";font-feature-settings:"liga";font-size:20px;line-height:1}
 .shell.collapsed #sidebar-toggle{position:static;margin:0 auto 12px;display:inline-flex}
-.shell.collapsed #sidebar-toggle .icon{display:inline-grid}
+.shell.collapsed #sidebar-toggle .icon{display:inline-grid !important}
+
+/* Custom in-app confirm dialog (replaces native window.confirm) */
+.confirm-overlay{position:fixed;inset:0;z-index:50;background:#0008;display:grid;place-items:center;padding:20px}
+.confirm-dialog{background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);max-width:420px;width:100%;padding:22px}
+.confirm-dialog h2{font-size:1.125rem;margin-bottom:8px}
+.confirm-dialog p{color:var(--muted);font-size:.9375rem;margin-bottom:18px;overflow-wrap:anywhere}
+.confirm-dialog .row{display:flex;gap:10px;justify-content:flex-end}
+.confirm-dialog .btn.danger{background:var(--danger);color:#2b0a0e;border-color:var(--danger)}
 .sidebar{position:sticky;top:0;height:100dvh;display:flex;flex-direction:column;gap:24px;background:var(--rail);border-right:1px solid var(--line);padding:24px 16px 16px;overflow:auto}
 .brand{display:flex;align-items:center;gap:11px;min-height:46px;margin-inline:6px;font:750 1.125rem/1 var(--head);letter-spacing:-.03em;white-space:nowrap;overflow:hidden}
 .brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

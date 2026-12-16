@@ -12,8 +12,13 @@ import { listen } from "@tauri-apps/api/event";
 import {
   routes, themes, exercises, exerciseTypeMeta,
   $, $$, h, icon, button, iconButton, tile, badge, header, back, empty,
-  readStorage, writeStorage, toast, sky,
+  readStorage, writeStorage, toast, sky, confirmDialog,
 } from "./data.js";
+
+// 1. Override native window.confirm with the in-app styled dialog so all confirm()
+//    calls (delete vocab/topic/etc.) match the app UI instead of the browser default.
+const nativeConfirm = window.confirm.bind(window);
+window.confirm = (msg) => confirmDialog(String(msg), { title: "Xác nhận", okLabel: "OK", cancelLabel: "Huỷ" }).then(Boolean);
 
 const state = {
   route: "overview",
@@ -1914,9 +1919,14 @@ document.addEventListener("click", async (event) => {
     case "menu":
       showMenu();
       break;
-    case "toggle-sidebar":
-      document.querySelector(".shell")?.classList.toggle("collapsed");
+    case "toggle-sidebar": {
+      const shell = document.querySelector(".shell");
+      shell?.classList.toggle("collapsed");
+      // Swap the icon: menu_open (expanded) <-> menu (collapsed).
+      const ic = document.querySelector("#sidebar-toggle .icon");
+      if (ic) ic.textContent = shell?.classList.contains("collapsed") ? "menu" : "menu_open";
       break;
+    }
     case "close-menu":
       menu?.close();
       break;
