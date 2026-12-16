@@ -1,4 +1,4 @@
-/* createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe */
+/* createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe */
 
 /* ============================================================
    Lazy Learn design system — ported from docs/plan/lazy-learn-reference.html
@@ -113,6 +113,10 @@ small,.small{font-size:.875rem}
 .shell.collapsed .sidebar .nav-link span:not(.icon),.shell.collapsed .nav-caption,.shell.collapsed .brand span,.shell.collapsed .sidebar-footer .btn span{display:none}
 .shell.collapsed .nav-link{justify-content:center;padding:7px}
 .shell.collapsed .brand{justify-content:center}
+/* Keep the sidebar toggle visible and its icon rendered when collapsed (html2canvas-safe) */
+#sidebar-toggle .icon{display:inline-grid}
+.shell.collapsed #sidebar-toggle{position:static;margin:0 auto 12px;display:inline-flex}
+.shell.collapsed #sidebar-toggle .icon{display:inline-grid}
 .sidebar{position:sticky;top:0;height:100dvh;display:flex;flex-direction:column;gap:24px;background:var(--rail);border-right:1px solid var(--line);padding:24px 16px 16px;overflow:auto}
 .brand{display:flex;align-items:center;gap:11px;min-height:46px;margin-inline:6px;font:750 1.125rem/1 var(--head);letter-spacing:-.03em;white-space:nowrap;overflow:hidden}
 .brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -157,12 +161,11 @@ textarea.field{display:block;min-height:116px;resize:vertical}
 .field-label>span{font-size:.875rem;font-weight:600}
 .kbd{font-size:.75rem;line-height:1.2;color:var(--muted);border:1px solid var(--line);border-radius:5px;padding:3px 6px;white-space:nowrap}
 .badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 9px;background:var(--wash);color:var(--accent);font-size:.8125rem;font-weight:640;line-height:1.35}
-.badge.mint{color:var(--mint);background:color-mix(in srgb,var(--mint) 11%,var(--surface))}
+.badge.mint{color:var(--mint);background:rgba(128,221,198,0.11)}
 .status-dot{width:7px;height:7px;flex:none;border-radius:50%;background:currentColor}
 .tile-icon{display:grid;place-items:center;width:44px;height:44px;flex:none;border-radius:12px;background:var(--wash);color:var(--accent)}
-.tile-icon.mint,.tile-icon.warm{background:color-mix(in srgb,currentColor 12%,var(--surface))}
-.tile-icon.mint{color:var(--mint)}
-.tile-icon.warm{color:var(--warm)}
+.tile-icon.mint{color:var(--mint);background:rgba(128,221,198,0.12)}
+.tile-icon.warm{color:var(--warm);background:rgba(246,199,132,0.12)}
 .actions>.btn{flex:none}
 .hero{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;min-height:246px;padding:28px 30px;border:1px solid #514274;border-radius:22px;background:radial-gradient(ellipse at 78% 100%,#2c2051 0%,transparent 68%),linear-gradient(112deg,#1f1839,#211939 43%,#30205a);color:#FFF8FC}
 .hero-copy{position:relative;z-index:1;max-width:460px}
@@ -305,9 +308,9 @@ dialog::backdrop{background:#080916aa}
    ============================================================ */
 
 .banner {
-  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  background: rgba(255,158,167,0.14);
   color: var(--danger);
-  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--line));
+  border: 1px solid rgba(255,158,167,0.55);
   border-radius: 12px;
   padding: 10px 14px;
   margin: 14px 30px 0;
@@ -327,21 +330,21 @@ dialog::backdrop{background:#080916aa}
 
 .btn.small { min-height: 34px; padding: 5px 10px; font-size: .8125rem; }
 .btn.danger {
-  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
-  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  background: rgba(255,158,167,0.14);
+  border-color: rgba(255,158,167,0.55);
   color: var(--danger);
 }
 
-.badge.achieved { color: var(--mint); background: color-mix(in srgb, var(--mint) 12%, var(--surface)); }
-.badge.skipped { color: var(--warm); background: color-mix(in srgb, var(--warm) 12%, var(--surface)); }
-.badge.pending { color: var(--warm); background: color-mix(in srgb, var(--warm) 14%, var(--surface)); }
+.badge.achieved { color: var(--mint); background: rgba(128,221,198,0.12); }
+.badge.skipped { color: var(--warm); background: rgba(246,199,132,0.12); }
+.badge.pending { color: var(--warm); background: rgba(246,199,132,0.14); }
 
 /* Exercise engine v2: vocab SRS level badges (L1-L5) and exercise level badges. */
-.badge.l1 { color: #ff9d9d; background: color-mix(in srgb, #ff9d9d 14%, var(--surface)); }
-.badge.l2 { color: var(--warm); background: color-mix(in srgb, var(--warm) 14%, var(--surface)); }
-.badge.l3 { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
-.badge.l4 { color: #6fc3ff; background: color-mix(in srgb, #6fc3ff 14%, var(--surface)); }
-.badge.l5 { color: var(--mint); background: color-mix(in srgb, var(--mint) 14%, var(--surface)); }
+.badge.l1 { color: #ff9d9d; background: rgba(255,157,157,0.14); }
+.badge.l2 { color: var(--warm); background: rgba(246,199,132,0.14); }
+.badge.l3 { color: var(--accent); background: rgba(181,156,255,0.14); }
+.badge.l4 { color: #6fc3ff; background: rgba(111,195,255,0.14); }
+.badge.l5 { color: var(--mint); background: rgba(128,221,198,0.14); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chip {
@@ -374,8 +377,8 @@ dialog::backdrop{background:#080916aa}
 .timer-chip.danger{color:var(--danger);border-color:var(--danger)}
 .hint-btn{display:inline-flex;align-items:center;gap:6px;font-size:.8125rem;color:var(--warm)}
 .feedback{padding:12px 14px;border-radius:10px;margin-top:10px;font-size:.875rem}
-.feedback.correct{background:color-mix(in srgb,var(--mint) 12%,transparent);border:1px solid color-mix(in srgb,var(--mint) 40%,transparent);color:var(--mint)}
-.feedback.wrong{background:color-mix(in srgb,var(--danger) 12%,transparent);border:1px solid color-mix(in srgb,var(--danger) 40%,transparent);color:var(--danger)}
+.feedback.correct{background:rgba(128,221,198,0.12);border:1px solid rgba(128,221,198,0.4);color:var(--mint)}
+.feedback.wrong{background:rgba(255,158,167,0.12);border:1px solid rgba(255,158,167,0.4);color:var(--danger)}
 .explanation-box{padding:10px 12px;background:var(--raised);border-radius:8px;font-size:.8125rem;color:var(--muted);margin-top:8px}
 .question-dots{display:flex;gap:6px;justify-content:center;margin-top:14px}
 .question-dots .dot{width:8px;height:8px;border-radius:50%;background:var(--line)}

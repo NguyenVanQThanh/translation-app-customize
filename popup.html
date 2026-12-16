@@ -1,7 +1,8 @@
 <!doctype html>
-<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity -->
-<!-- Quick-translate popup window (always-on-top, near cursor). Shows WordNet EN-EN + EN->VI
-     translation and actions: add to study list (with topic), pronounce (Rust TTS + Web fallback), copy, explain in chat. -->
+<!-- createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe -->
+<!-- Quick-translate popup window (always-on-top, near cursor). Auto-detects the selected text language:
+     English -> WordNet EN-EN + EN->VI, Vietnamese -> VI->EN (+ EN-EN dictionary lookup of the result).
+     Actions: add to study list (with topic), pronounce (Rust TTS + Web fallback), copy, explain in chat. -->
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -33,8 +34,9 @@
       <input id="phrase-input" aria-label="Word or phrase" placeholder="Word or phrase…" />
       <button id="go-btn">Translate</button>
     </div>
-    <div id="en-box" class="box"><div class="label">EN–EN (WordNet)</div><div id="en-out">—</div></div>
-    <div id="vi-box" class="box"><div class="label">EN → VI</div><div id="vi-out">—</div></div>
+    <div id="en-box" class="box"><div class="label">Anh → Anh (WordNet)</div><div id="en-out">—</div></div>
+    <div id="vi-box" class="box"><div class="label">Anh → Việt</div><div id="vi-out">—</div></div>
+    <div id="vien-box" class="box" hidden><div class="label">Việt → Anh</div><div id="vien-out">—</div></div>
     <div class="row">
       <select id="topic-select" aria-label="Topic"><option value="">No topic</option></select>
       <button class="primary" id="add-btn">+ Study List</button>
@@ -51,13 +53,38 @@
     import { listen } from "@tauri-apps/api/event";
 
     const phraseInput = document.getElementById("phrase-input");
+    const enBox = document.getElementById("en-box");
+    const viBox = document.getElementById("vi-box");
+    const vienBox = document.getElementById("vien-box");
     const enOut = document.getElementById("en-out");
     const viOut = document.getElementById("vi-out");
+    const vienOut = document.getElementById("vien-out");
     const topicSel = document.getElementById("topic-select");
     const statusEl = document.getElementById("status");
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-    let currentPayload = { source_text: "", en_en: null, en_vi: null };
+    // Vietnamese-specific diacritic letters (mirrors detect_lang in crates/core/src/translate.rs).
+    const VI_DIACRITICS = "àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ";
+    const VI_WORDS = ["và","của","là","có","không","được","người","này","cho","chào","với","trong","khi","đã","những","để","từ","thì","nên","rất","một","bạn","tôi","chúng","vì","nếu","các","đây","đó","lại","còn"];
+
+    // Auto-detect "vi" vs "en" (>5% Vietnamese-specific letters, or common Vietnamese words).
+    function detectLang(text) {
+      let letters = 0, vi = 0;
+      for (const ch of text) {
+        if (/[a-zA-ZÀ-ɏ]/.test(ch)) {
+          letters++;
+          if (VI_DIACRITICS.includes(ch)) vi++;
+        }
+      }
+      if (letters > 0 && (vi * 100) / letters > 5 && (vi >= 2 || letters <= 6)) return "vi";
+      const lower = text.toLowerCase();
+      const hits = VI_WORDS.filter((w) => lower.includes(w)).length;
+      if ((vi > 0 && hits >= 1) || hits >= 2) return "vi";
+      return "en";
+    }
+
+    let currentPayload = { source_text: "", en_en: null, en_vi: null, vi_en: null, detected_lang: "en" };
+    let lastViEnFetch = "";
     let activeAudio = null;
 
     async function loadTopics() {
@@ -70,10 +97,54 @@
 
     function renderPayload(p) {
       currentPayload = p || { source_text: "" };
+      currentPayload.detected_lang = currentPayload.source_text ? detectLang(currentPayload.source_text) : "en";
       phraseInput.value = currentPayload.source_text || "";
-      enOut.textContent = currentPayload.en_en || (currentPayload.error ? currentPayload.error : "No WordNet entry");
-      viOut.textContent = currentPayload.en_vi || "—";
+      const isVi = currentPayload.detected_lang === "vi";
+      // Toggle direction boxes: English text -> EN-EN + EN->VI, Vietnamese text -> VI->EN.
+      enBox.hidden = isVi;
+      viBox.hidden = isVi;
+      vienBox.hidden = !isVi;
+      if (isVi) {
+        vienOut.textContent = currentPayload.vi_en || "Đang dịch Việt → Anh…";
+        enOut.textContent = "—";
+        viOut.textContent = "—";
+      } else {
+        enOut.textContent = currentPayload.en_en || (currentPayload.error ? currentPayload.error : "No WordNet entry");
+        viOut.textContent = currentPayload.en_vi || "—";
+        vienOut.textContent = "—";
+      }
       statusEl.textContent = "";
+      if (isVi && currentPayload.source_text && lastViEnFetch !== currentPayload.source_text.trim()) {
+        lastViEnFetch = currentPayload.source_text.trim();
+        void fetchViEn(currentPayload.source_text);
+      }
+    }
+
+    // VI->EN: machine-translate via the translate_text command, then dictionary-lookup
+    // the first English word of the result in the EN-EN (WordNet) box.
+    async function fetchViEn(text) {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      try {
+        const r = await invoke("translate_text", { text: trimmed, from: "vi", to: "en" });
+        if ((currentPayload.source_text || "").trim() !== trimmed) return; // stale
+        currentPayload.vi_en = r.result_text;
+        vienOut.textContent = r.result_text || "—";
+        const firstWord = (r.result_text || "").split(/[^A-Za-z'-]/).filter(Boolean)[0] || "";
+        if (firstWord) {
+          try {
+            const d = await invoke("lookup_word", { word: firstWord });
+            if (d && d.result_text && (currentPayload.source_text || "").trim() === trimmed) {
+              enBox.hidden = false; // show dictionary gloss of the English result alongside VI->EN
+              enOut.textContent = d.result_text;
+            }
+          } catch {}
+        }
+      } catch (e) {
+        if ((currentPayload.source_text || "").trim() === trimmed) {
+          vienOut.textContent = "Error: " + e;
+        }
+      }
     }
 
     async function manualTranslate() {
@@ -102,11 +173,12 @@
       if (!headword) return;
       const tid = topicSel.value ? [Number(topicSel.value)] : [];
       try {
+        const isVi = currentPayload.detected_lang === "vi";
         await invoke("add_vocab_cmd", {
           v: {
             headword,
-            definition_en: currentPayload.en_en || null,
-            translation_vi: currentPayload.en_vi || null,
+            definition_en: isVi ? (currentPayload.vi_en || null) : (currentPayload.en_en || null),
+            translation_vi: isVi ? null : (currentPayload.en_vi || null),
             source: "popup",
             topic_ids: tid,
           },
@@ -141,7 +213,7 @@
     });
 
     document.getElementById("copy-btn").addEventListener("click", async () => {
-      const text = [currentPayload.en_vi, currentPayload.en_en].filter(Boolean).join("\n");
+      const text = [currentPayload.vi_en, currentPayload.en_vi, currentPayload.en_en].filter(Boolean).join("\n");
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);

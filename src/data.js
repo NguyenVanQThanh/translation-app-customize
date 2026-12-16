@@ -1,4 +1,4 @@
-// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-15 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
 // UI routes, theme definitions, starfield backdrop, exercise type metadata, static exercise sessions, and pure DOM helpers.
 // W-A: every exercise `hint` is now a meaning-based { vi, en } object (what the word/answer MEANS, not the first letter).
 // Dynamic domain data (vocab, topics, DB exercises, IELTS tests, chat, reports, settings) comes from Postgres via Tauri IPC;
@@ -7,6 +7,8 @@
 export const routes = {
   overview: ['Tổng quan', 'dashboard'],
   vocabulary: ['Từ vựng', 'book_2'],
+
+  progress: ['Tiến trình', 'trending_up'],
   mindmap: ['Sơ đồ chủ đề', 'account_tree'],
   practice: ['Bài tập', 'edit_note'],
   exercise: ['Làm bài', 'edit_note', 'practice'],

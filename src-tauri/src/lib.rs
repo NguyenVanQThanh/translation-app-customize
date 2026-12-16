@@ -169,14 +169,22 @@ fn trigger_popup_flow(app: &AppHandle) {
 async fn build_popup_payload(state: &AppState, text: &str) -> PopupPayload {
     let trimmed = text.trim().to_string();
     let tr = state.translate.read().await.clone();
-    let (en_en_res, en_vi_res) = tokio::join!(
-        tr.lookup_en_en(&trimmed),
-        tr.translate(&trimmed, "en", "vi")
-    );
+    let detected = app_core::translate::detect_lang(&trimmed).to_string();
+    let (en_en_res, en_vi_res, vi_en_res) = if detected == "vi" {
+        (None, None, tr.translate(&trimmed, "vi", "en").await.ok().map(|r| r.result_text))
+    } else {
+        let (a, b) = tokio::join!(
+            tr.lookup_en_en(&trimmed),
+            tr.translate(&trimmed, "en", "vi")
+        );
+        (a.ok().flatten().map(|r| r.result_text), b.ok().map(|r| r.result_text), None)
+    };
     PopupPayload {
         source_text: trimmed,
-        en_en: en_en_res.ok().flatten().map(|r| r.result_text),
-        en_vi: en_vi_res.ok().map(|r| r.result_text),
+        en_en: en_en_res,
+        en_vi: en_vi_res,
+        vi_en: vi_en_res,
+        detected_lang: Some(detected),
         pronunciation: None,
         pos: None,
         example_en: None,
@@ -377,6 +385,79 @@ async fn open_explain_in_chat_cmd(
 #[tauri::command]
 async fn take_explain_phrase_cmd(state: State<'_, AppState>) -> Result<Option<String>, String> {
     Ok(state.pending_explain_phrase.lock().await.take())
+}
+
+/// AI explanation for an exercise/IELTS question: why the given answer is correct or wrong.
+/// 1. Build a focused prompt (question + correct answer + user's answer + context).
+/// 2. Call the active ChatProvider (Mistral/Ollama) non-streaming.
+/// 3. Return the explanation text (Vietnamese, since the app UI is Vietnamese).
+#[tauri::command]
+async fn ai_explain_answer_cmd(
+    state: State<'_, AppState>,
+    question: String,
+    correct_answer: String,
+    user_answer: Option<String>,
+    context: Option<String>,
+) -> Result<String, String> {
+    let provider = state.chat.read().await.clone();
+    let user_part = match &user_answer {
+        Some(a) if !a.trim().is_empty() => format!("Học viên trả lời: \"{a}\". "),
+        _ => "Học viên chưa trả lời. ".to_string(),
+    };
+    let ctx = context.unwrap_or_default();
+    let messages = vec![
+        app_core::chat::ChatMessage {
+            role: "system".into(),
+            content: "Bạn là giáo viên tiếng Anh giải thích ngắn gọn, rõ ràng bằng tiếng Việt. \
+                      Trả lời chỉ phần giải thích, không dùng markdown phức tạp, tối đa 4 câu."
+                .into(),
+        },
+        app_core::chat::ChatMessage {
+            role: "user".into(),
+            content: format!(
+                "Câu hỏi: {question}\nĐáp án đúng: {correct_answer}\n{user_part}{ctx}\n\
+                 Giải thích tại sao đáp án đúng là \"{correct_answer}\" và (nếu có) sai ở đâu?"
+            ),
+        },
+    ];
+    provider
+        .complete(&messages)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// AI-generated hint for a hard question (conversation / IELTS reading / listening).
+/// 1. Build a prompt asking for a meaning-based hint (not the answer).
+/// 2. Call the active ChatProvider non-streaming, return the hint text.
+#[tauri::command]
+async fn ai_hint_cmd(
+    state: State<'_, AppState>,
+    question: String,
+    context: Option<String>,
+    lang: Option<String>,
+) -> Result<String, String> {
+    let provider = state.chat.read().await.clone();
+    let lang = lang.unwrap_or_else(|| "vi".into());
+    let lang_instr = if lang == "en" {
+        "Reply in English: give a meaning-based hint (what the word/phrase means), NOT the answer."
+    } else {
+        "Trả lời bằng tiếng Việt: gợi ý theo nghĩa của từ/cụm từ, KHÔNG đưa ra đáp án."
+    };
+    let ctx = context.unwrap_or_default();
+    let messages = vec![
+        app_core::chat::ChatMessage {
+            role: "system".into(),
+            content: format!("Bạn là trợ lý học tập. {lang_instr} Tối đa 2 câu, ngắn gọn."),
+        },
+        app_core::chat::ChatMessage {
+            role: "user".into(),
+            content: format!("Câu hỏi: {question}\n{ctx}\nGợi ý:"),
+        },
+    ];
+    provider
+        .complete(&messages)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1120,6 +1201,8 @@ pub fn run() {
             hide_popup_cmd,
             open_explain_in_chat_cmd,
             take_explain_phrase_cmd,
+            ai_explain_answer_cmd,
+            ai_hint_cmd,
             add_vocab_cmd,
             delete_vocab_cmd,
             search_vocab_cmd,

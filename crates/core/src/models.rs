@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
 //! Data models shared across crates. Field names mirror the DB schema (migrations/0001_init.sql).
 
 use chrono::{DateTime, Utc};
@@ -79,6 +79,8 @@ pub struct PopupPayload {
     pub source_text: String,
     pub en_en: Option<String>,
     pub en_vi: Option<String>,
+    pub vi_en: Option<String>,
+    pub detected_lang: Option<String>,
     pub pronunciation: Option<String>,
     pub pos: Option<String>,
     pub example_en: Option<String>,

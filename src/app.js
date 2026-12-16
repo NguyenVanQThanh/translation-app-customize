@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Mistral Vibe
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
 // Lazy Learn Dashboard SPA — full Lazy Learn UI & features backed 100% by PostgreSQL & Tauri IPC.
 // Routes: overview, vocabulary, mindmap, practice, exercise, ielts, reading, listening,
 //         chat, reports, report, settings, translate.
@@ -32,6 +32,9 @@ const state = {
   selectedTopicId: null,
   vocabProgressMap: new Map(),
   exerciseLevelFilter: 0,
+  // W1: word-progress screen (level filter + sort) and per-question AI hint cache for sessions.
+  progressLevel: 0,
+  progressSort: "level",
   activeExercise: null,
   session: null,
   attempts: readStorage("exercise_attempts", {}),
@@ -65,6 +68,18 @@ function hintText(q) {
   if (!hint) return "";
   if (typeof hint === "string") return hint;
   return hint[state.lang] ?? hint.vi ?? "";
+}
+
+/** W1: sentinel stored in an aiExplanation/aiHint cache slot while the AI call is in flight. */
+const AI_LOADING = "__loading__";
+
+/** W1: render a cached AI text block (explanation or hint) in a border-left accent box. */
+function aiBoxHtml(text, label) {
+  if (!text) return "";
+  if (text === AI_LOADING) {
+    return `<div class="explanation-box ai-explanation" style="border-left:3px solid var(--accent)"><b>${icon("psychology")} ${h(label)}:</b> <span class="muted">Đang tạo…</span></div>`;
+  }
+  return `<div class="explanation-box ai-explanation" style="border-left:3px solid var(--accent)"><b>${icon("psychology")} ${h(label)}:</b> ${h(text)}</div>`;
 }
 
 // --- DB status banner ---
@@ -343,6 +358,84 @@ async function refreshVocabResults() {
   if (count) count.textContent = `${visible.length} từ`;
   const res = $("#word-results");
   if (res) res.innerHTML = dbWordList(visible, state.vocabProgressMap, { withStar: true, withDelete: true });
+}
+
+// --- 2b. Word Progress ("Tiến trình từ vựng") ---
+
+/** W1: merge the vocab list with SRS progress rows and render the progress screen.
+ * 1. Load all vocab words + all progress rows; words without a progress row default to L1/0đ.
+ * 2. Summary stats: total words, count per level L1-L5, average level.
+ * 3. Level filter buttons (Tất cả/L1-L5) and sort by level or points; render the word list.
+ */
+async function progress() {
+  if (!(await checkDbStatus())) return header("Tiến trình từ vựng", "CSDL đang offline.") + empty("Hãy kết nối PostgreSQL.");
+  const [rows, progressRows] = await Promise.all([
+    invoke("search_vocab_cmd", { q: "", topicId: null }),
+    invoke("get_all_vocab_progress_cmd").catch(() => []),
+  ]);
+  const progressMap = new Map((progressRows || []).map((p) => [p.vocab_id ?? p.id, p]));
+  state.vocabProgressMap = progressMap;
+  const merged = (rows || []).map((v) => ({
+    v,
+    p: progressMap.get(v.id) || { level: 1, points: 0, correct_count: 0, wrong_count: 0, last_reviewed: null },
+  }));
+
+  // 2. Summary: total, per-level counts, average level.
+  const total = merged.length;
+  const perLevel = [0, 0, 0, 0, 0, 0];
+  let levelSum = 0;
+  for (const { p } of merged) {
+    const l = Math.min(5, Math.max(1, Number(p.level) || 1));
+    perLevel[l]++;
+    levelSum += l;
+  }
+  const avgLevel = total ? (levelSum / total).toFixed(1) : "0.0";
+  const summary = `<div class="grid cols-3 dashboard-stats" style="margin-bottom:16px">
+    <div class="pane stat">${tile("book_2", "")}<div><p>Tổng số từ</p><strong>${total}</strong></div></div>
+    <div class="pane stat">${tile("trending_up", "mint")}<div><p>Cấp trung bình</p><strong>L${avgLevel}</strong></div></div>
+    <div class="pane stat"><div><p>Số từ theo cấp</p><div class="row" style="flex-wrap:wrap;gap:6px">${[1, 2, 3, 4, 5].map((l) => badge(`L${l}: ${perLevel[l]}`, "l" + l)).join("")}</div></div></div>
+  </div>`;
+
+  // 3. Level filter + sort controls.
+  const level = state.progressLevel || 0;
+  const sort = state.progressSort || "level";
+  const filterBar = `<div class="row" role="group" aria-label="Lọc theo cấp" style="margin-bottom:8px">
+    ${[0, 1, 2, 3, 4, 5].map((l) => button(l === 0 ? "Tất cả" : "L" + l, { action: "progress-filter-level", attr: `data-level="${l}" aria-pressed="${level === l}"`, style: level === l ? "primary" : "quiet" })).join("")}
+  </div>
+  <div class="row" role="group" aria-label="Sắp xếp" style="margin-bottom:14px">
+    ${button("Sắp xếp: Cấp", { action: "progress-sort", attr: `data-sort="level" aria-pressed="${sort === "level"}"`, style: sort === "level" ? "primary" : "quiet" })}
+    ${button("Sắp xếp: Điểm", { action: "progress-sort", attr: `data-sort="points" aria-pressed="${sort === "points"}"`, style: sort === "points" ? "primary" : "quiet" })}
+  </div>`;
+
+  let shown = level ? merged.filter(({ p }) => (Number(p.level) || 1) === level) : merged.slice();
+  shown.sort((a, b) =>
+    sort === "points"
+      ? (Number(b.p.points) || 0) - (Number(a.p.points) || 0)
+      : (Number(b.p.level) || 1) - (Number(a.p.level) || 1) || (Number(b.p.points) || 0) - (Number(a.p.points) || 0)
+  );
+
+  const list = shown.length
+    ? `<ul class="list">${shown
+        .map(({ v, p }) => {
+          const lvl = Math.min(5, Math.max(1, Number(p.level) || 1));
+          const last = p.last_reviewed ? new Date(p.last_reviewed).toLocaleString("vi-VN") : "Chưa ôn lần nào";
+          const metaParts = [v.pos, v.translation_vi].filter(Boolean);
+          return `<li class="list-item word">
+            <div>
+              <span class="list-label">${h(v.headword)} ${badge(`L${lvl} · ${p.points ?? 0}đ`, "l" + lvl)}</span>
+              ${metaParts.length ? `<span class="list-meta">${h(metaParts.join(" · "))}</span>` : ""}
+              <span class="list-meta">Đúng: <b>${p.correct_count ?? 0}</b> · Sai: <b>${p.wrong_count ?? 0}</b> · Lần ôn cuối: ${h(last)}</span>
+            </div>
+          </li>`;
+        })
+        .join("")}</ul>`
+    : empty("Không có từ nào phù hợp bộ lọc.");
+
+  return header("Tiến trình từ vựng", "Cấp độ (L1-L5), điểm và lịch sử ôn của từng từ — nguồn sự thật thay cho XP.") + summary + `<section class="pane">
+    <div class="pane-head"><h2>Tất cả từ vựng</h2><p class="small muted" role="status">${shown.length}/${total} từ</p></div>
+    ${filterBar}
+    ${list}
+  </section>`;
 }
 
 // --- 3. Mindmap (Lazy Learn CSS Tree + PostgreSQL Topics/Links) ---
@@ -683,10 +776,11 @@ async function nextSessionQuestion() {
   await render();
 }
 
-/** Reveal the hint for the current question: counts as used and costs 1 XP. */
+/** W1: reveal the hint area for the current question. Hints are unlimited — no XP penalty;
+ *  hintsUsed only feeds the stats on the results screen. */
 function useSessionHint() {
   const s = state.session;
-  if (!s || s.phase !== "question" || s.hintShown) return;
+  if (!s || s.phase !== "question") return;
   s.hintShown = true;
   s.hintsUsed++;
   void render();
@@ -704,6 +798,7 @@ function openExerciseSession(exIdx) {
     answers: [],
     hintsUsed: 0,
     hintShown: false,
+    aiHints: {},
     startedAt: Date.now(),
     timeLeft: ex.timePerQuestion,
     timerId: null,
@@ -751,7 +846,7 @@ function renderSessionGuide(ex, typeLabel) {
     </div>
     <ul class="list" style="text-align:left;max-width:440px;margin:0 auto">
       <li class="list-item"><span>Mỗi câu có timer ${ex.timePerQuestion}s — hết giờ tự động tính sai.</span></li>
-      <li class="list-item"><span>${icon("lightbulb")} Hint giảm 1 XP mỗi lần dùng.</span></li>
+      <li class="list-item"><span>${icon("lightbulb")} Hint không giới hạn (kể cả gợi ý AI) — không trừ XP.</span></li>
       <li class="list-item"><span>Trả lời đúng +XP theo cấp từ vựng.</span></li>
     </ul>
     <div class="actions" style="justify-content:center;margin-top:16px">
@@ -780,9 +875,12 @@ function renderSessionQuestion(ex, typeLabel) {
     <section class="pane stack">
       <h2 lang="en">${h(q.prompt)}</h2>
       ${inputHtml}
-      ${s.hintShown ? `<p class="explanation-box">${icon("lightbulb")} Gợi ý: ${h(hintText(q))} <span class="muted">(-1 XP)</span></p>` : ""}
+      ${s.hintShown ? `<div class="explanation-box">${icon("lightbulb")} ${hintText(q) ? `Gợi ý: ${h(hintText(q))}` : "Câu này chưa có gợi ý tĩnh — dùng Gợi ý AI bên dưới."}
+        <div class="row" style="margin-top:6px">${button("Gợi ý AI", { action: "ai-hint", symbol: "psychology", style: "hint-btn", attr: s.aiHints[s.currentQ] === AI_LOADING ? "disabled" : "" })}</div>
+        ${aiBoxHtml(s.aiHints[s.currentQ], "Gợi ý AI")}
+      </div>` : ""}
       <div class="row">
-        ${button("Gợi ý", { action: "use-hint", symbol: "lightbulb", style: "hint-btn", attr: s.hintShown ? "disabled" : "" })}
+        ${button("Gợi ý", { action: "use-hint", symbol: "lightbulb", style: "hint-btn" })}
         ${button("Nộp bài", { action: "submit-answer", symbol: "check", style: "primary" })}
       </div>
       ${sessionDotsHtml(s, total)}
@@ -810,7 +908,9 @@ function renderSessionFeedback(ex, typeLabel) {
         <div>Đáp án đúng: <b lang="en">${h(accepted.join(" / "))}</b>${last.given && !last.correct ? ` — bạn trả lời: <b lang="en">${h(last.given)}</b>` : ""}</div>
       </div>
       <div class="explanation-box"><b>Giải thích:</b> ${h(q.explanation)}</div>
+      ${aiBoxHtml(last.aiExplanation, "Giải thích AI")}
       <div class="actions">
+        ${button("Giải thích bằng AI", { action: "ai-explain", symbol: "psychology", style: "quiet", attr: last.aiExplanation === AI_LOADING ? "disabled" : "" })}
         ${button(isLast ? "Xem kết quả" : "Câu tiếp theo", { action: "next-question", symbol: "arrow_forward", style: "primary" })}
       </div>
       ${sessionDotsHtml(s, total)}
@@ -824,7 +924,8 @@ function renderSessionResults(ex, typeLabel) {
   const score = s.answers.filter((a) => a.correct).length;
   const pct = Math.round((score / total) * 100);
   const elapsedSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
-  const xp = s.answers.reduce((sum, a, i) => sum + (a.correct ? sessionQuestionXp(ex, ex.questions[i]) : 0), 0) - s.hintsUsed;
+  // W1: hints are unlimited, so hintsUsed no longer deducts XP.
+  const xp = s.answers.reduce((sum, a, i) => sum + (a.correct ? sessionQuestionXp(ex, ex.questions[i]) : 0), 0);
   const r = 52;
   const circ = 2 * Math.PI * r;
   const ring = `<svg class="score-ring" width="140" height="140" viewBox="0 0 140 140" role="img" aria-label="Đúng ${pct}%">
@@ -978,6 +1079,9 @@ function newIeltsSession(t, kind) {
     questions: ieltsFlatQuestions(t),
     currentQ: 0,
     answers: {},
+    // W1: unlimited hints per question key (static + AI), counted for stats only.
+    hints: {},
+    hintsUsed: 0,
     startedAt: null,
     timeLeft: (t.duration_min || (kind === "reading" ? 60 : 30)) * 60,
     timerId: null,
@@ -1047,7 +1151,7 @@ async function submitIelts(auto = false) {
     const ok = ans !== "" && given.toLowerCase() === ans.toLowerCase();
     if (ok) score++;
     if (ans) void recordAnswerForWord(ans, ok);
-    return { n: q.n ?? i + 1, q: q.q, given, answer: ans, ok };
+    return { n: q.n ?? i + 1, q: q.q, given, answer: ans, ok, explanation: q.explanation ?? q.hint ?? "" };
   });
   s.phase = "results";
   s.result = {
@@ -1124,6 +1228,9 @@ function ieltsQuestionHtml(s) {
     ? ["YES", "NO", "NOT GIVEN"]
     : null;
   const total = s.questions.length;
+  // W1: unlimited hints — static hint (if any) plus an AI hint fetched on demand.
+  const hintState = s.hints?.[q.key] || {};
+  const aiHint = s.hints?.[q.key]?.ai || "";
   return `<fieldset class="question">
     <legend lang="en">${q.n ?? idx + 1}. ${h(q.q)}</legend>
     ${choices
@@ -1134,7 +1241,12 @@ function ieltsQuestionHtml(s) {
           .join("")
       : `<input class="field" value="${h(saved)}" data-action="ielts-answer" data-key="${q.key}" lang="en" placeholder="Nhập đáp án…">`}
   </fieldset>
+  ${hintState.shown ? `<div class="explanation-box">${icon("lightbulb")} ${hintText(q) ? `Gợi ý: ${h(hintText(q))}` : "Câu này chưa có gợi ý tĩnh — dùng Gợi ý AI bên dưới."}
+    <div class="row" style="margin-top:6px">${button("Gợi ý AI", { action: "ielts-ai-hint", symbol: "psychology", style: "hint-btn", attr: aiHint === AI_LOADING ? "disabled" : "" })}</div>
+    ${aiBoxHtml(aiHint, "Gợi ý AI")}
+  </div>` : ""}
   <div class="row" style="margin-top:14px;flex-wrap:wrap">
+    ${button("Gợi ý", { action: "ielts-use-hint", symbol: "lightbulb", style: "hint-btn" })}
     ${button("Câu trước", { action: "ielts-prev", symbol: "arrow_back", attr: idx === 0 ? "disabled" : "" })}
     ${button("Câu sau", { action: "ielts-next", symbol: "arrow_forward", attr: idx >= total - 1 ? "disabled" : "" })}
     ${button(`Nộp bài`, { action: "submit-ielts", symbol: "check", style: "primary" })}
@@ -1219,9 +1331,11 @@ function ieltsResultsHtml(s) {
       <div class="pane-head"><h2>Xem lại từng câu</h2>${badge(r.total + " câu")}</div>
       <ul class="list">${r.review
         .map(
-          (rv) => `<li class="list-item">
+          (rv, ri) => `<li class="list-item">
             <div><span class="list-label" lang="en">${rv.n}. ${h(rv.q)}</span>
-            <span class="list-meta">Bạn chọn: <b lang="en">${rv.given ? h(rv.given) : "—"}</b> · Đáp án: <b lang="en">${h(rv.answer)}</b></span></div>
+            <span class="list-meta">Bạn chọn: <b lang="en">${rv.given ? h(rv.given) : "—"}</b> · Đáp án: <b lang="en">${h(rv.answer)}</b></span>
+            ${aiBoxHtml(rv.aiExplanation, "Giải thích AI")}
+            <div class="row" style="margin-top:6px">${button("Giải thích câu này bằng AI", { action: "ai-explain-ielts", symbol: "psychology", style: "quiet", attr: `data-idx="${ri}"${rv.aiExplanation === AI_LOADING ? " disabled" : ""}` })}</div></div>
             ${rv.ok ? badge("Đúng", "mint") : badge("Sai", "pending")}
           </li>`
         )
@@ -1649,6 +1763,7 @@ function translate() {
 const views = {
   overview,
   vocabulary,
+  progress,
   mindmap,
   practice,
   exercise,
@@ -1712,7 +1827,7 @@ function navLink(route, shortLabel) {
 function initShell() {
   if (!$("#nav")) return;
   $("#nav").innerHTML = [
-    ["Không gian học", ["overview", "vocabulary", "mindmap", "practice", "ielts"]],
+    ["Không gian học", ["overview", "vocabulary", "progress", "mindmap", "practice", "ielts"]],
     ["Hội thoại", ["chat", "reports"]],
   ]
     .map(([title, keys]) => `<div class="nav-group"><div class="nav-caption">${title}</div>${keys.map((k) => navLink(k)).join("")}</div>`)
@@ -1891,6 +2006,7 @@ document.addEventListener("click", async (event) => {
       s.answers = [];
       s.hintsUsed = 0;
       s.hintShown = false;
+      s.aiHints = {};
       s.startedAt = Date.now();
       startSessionTimer();
       await render();
@@ -1905,6 +2021,121 @@ document.addEventListener("click", async (event) => {
       break;
     case "use-hint":
       useSessionHint();
+      break;
+
+    // W1: ask the AI to explain the just-answered question; result cached on the answer entry.
+    case "ai-explain": {
+      const s = state.session;
+      if (!s || s.phase !== "feedback") break;
+      const ex = sessionExercise();
+      const q = ex?.questions[s.currentQ];
+      const last = s.answers[s.answers.length - 1];
+      if (!q || !last || (last.aiExplanation && last.aiExplanation !== AI_LOADING)) break;
+      const accepted = Array.isArray(q.answer) ? q.answer : [q.answer];
+      last.aiExplanation = AI_LOADING;
+      await render();
+      try {
+        last.aiExplanation = String(await invoke("ai_explain_answer_cmd", {
+          question: q.prompt,
+          correctAnswer: accepted.join(" / "),
+          userAnswer: last.given,
+          context: q.explanation,
+        }));
+      } catch (e) {
+        last.aiExplanation = "Lỗi: " + e;
+      }
+      await render();
+      break;
+    }
+
+    // W1: unlimited AI hint for the current session question, cached per question index.
+    case "ai-hint": {
+      const s = state.session;
+      if (!s || s.phase !== "question") break;
+      const q = sessionExercise()?.questions[s.currentQ];
+      if (!q) break;
+      const cur = s.aiHints[s.currentQ];
+      if (cur && cur !== AI_LOADING) break;
+      s.aiHints[s.currentQ] = AI_LOADING;
+      await render();
+      try {
+        s.aiHints[s.currentQ] = String(await invoke("ai_hint_cmd", {
+          question: q.prompt,
+          context: q.explanation,
+          lang: state.lang,
+        }));
+      } catch (e) {
+        s.aiHints[s.currentQ] = "Lỗi: " + e;
+      }
+      await render();
+      break;
+    }
+
+    // W1: AI explanation for one IELTS results review row, cached on the review entry.
+    case "ai-explain-ielts": {
+      const s = state.ieltsSession;
+      const rv = s?.result?.review?.[Number(info.idx)];
+      if (!rv || (rv.aiExplanation && rv.aiExplanation !== AI_LOADING)) break;
+      rv.aiExplanation = AI_LOADING;
+      await render();
+      try {
+        rv.aiExplanation = String(await invoke("ai_explain_answer_cmd", {
+          question: rv.q,
+          correctAnswer: rv.answer,
+          userAnswer: rv.given,
+          context: rv.explanation || null,
+        }));
+      } catch (e) {
+        rv.aiExplanation = "Lỗi: " + e;
+      }
+      await render();
+      break;
+    }
+
+    // W1: reveal the (unlimited) hint area for the current IELTS question.
+    case "ielts-use-hint": {
+      const s = state.ieltsSession;
+      if (!s || s.phase !== "test") break;
+      const q = s.questions[s.currentQ];
+      if (!q) break;
+      s.hints[q.key] = { ...(s.hints[q.key] || {}), shown: true };
+      s.hintsUsed++;
+      void render();
+      break;
+    }
+
+    // W1: fetch an AI hint for the current IELTS question, cached per question key.
+    case "ielts-ai-hint": {
+      const s = state.ieltsSession;
+      if (!s || s.phase !== "test") break;
+      const q = s.questions[s.currentQ];
+      if (!q) break;
+      const cur = s.hints[q.key]?.ai;
+      if (cur && cur !== AI_LOADING) break;
+      s.hints[q.key] = { ...(s.hints[q.key] || {}), shown: true, ai: AI_LOADING };
+      await render();
+      try {
+        const text = await invoke("ai_hint_cmd", {
+          question: q.q,
+          context: q.explanation ?? hintText(q) ?? null,
+          lang: state.lang,
+        });
+        s.hints[q.key] = { ...(s.hints[q.key] || {}), ai: String(text) };
+      } catch (e) {
+        s.hints[q.key] = { ...(s.hints[q.key] || {}), ai: "Lỗi: " + e };
+      }
+      await render();
+      break;
+    }
+
+    case "progress-filter-level":
+      state.progressLevel = Number(info.level) || 0;
+      void render();
+      break;
+
+    case "progress-sort":
+      state.progressSort = info.sort === "points" ? "points" : "level";
+      void render();
       break;
     case "restart-session":
       restartExerciseSession();

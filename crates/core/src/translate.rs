@@ -1,4 +1,4 @@
-// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-15 | updatedBy: Antigravity
+// createdAt: 2026-12-14 | createdBy: Mistral Vibe | updatedAt: 2026-12-16 | updatedBy: Mistral Vibe
 //! Translation providers. `TranslationProvider` is the swap point:
 //! EN-EN lookups go to the local WordNet-backed DB table (`wordnet_entries`), EN<->VI goes to the
 //! LibreTranslate Docker service (with vocab + Mistral API fallback when offline), and a cloud API
@@ -52,6 +52,47 @@ impl HybridProvider {
 #[serde(rename_all = "camelCase")]
 struct LibreResponse {
     translated_text: String,
+}
+
+/// Vietnamese-specific diacritic letters (lowercase + uppercase), including đ/Đ.
+const VI_DIACRITICS: &str = "àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ";
+
+/// Common Vietnamese words, used as a weak signal when diacritic density is low.
+const VI_COMMON_WORDS: &[&str] = &[
+    "và", "của", "là", "có", "không", "được", "người", "này", "cho", "chào",
+    "với", "trong", "khi", "đã", "những", "để", "từ", "thì", "nên", "rất",
+    "một", "bạn", "tôi", "chúng", "vì", "nếu", "các", "đây", "đó", "lại", "còn",
+];
+
+/// Detect the language of `text` for popup auto-direction.
+/// 1. Count alphabetic letters and how many carry Vietnamese-specific diacritics.
+/// 2. If Vietnamese-specific letters exceed 5% of all letters (with at least 2 such letters,
+///    or any count for short selections of <= 6 letters), return "vi".
+/// 3. Otherwise, if common Vietnamese words appear (with at least one diacritic hit,
+///    or two word hits alone), return "vi". Default is "en".
+pub fn detect_lang(text: &str) -> &'static str {
+    let mut letters = 0usize;
+    let mut vi_letters = 0usize;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            letters += 1;
+            if VI_DIACRITICS.contains(ch) {
+                vi_letters += 1;
+            }
+        }
+    }
+    if letters > 0 && vi_letters * 100 / letters > 5 && (vi_letters >= 2 || letters <= 6) {
+        return "vi";
+    }
+    let lower = text.to_lowercase();
+    let hits = VI_COMMON_WORDS
+        .iter()
+        .filter(|w| lower.contains(**w))
+        .count();
+    if (vi_letters > 0 && hits >= 1) || hits >= 2 {
+        return "vi";
+    }
+    "en"
 }
 
 fn clean_lookup_term(raw: &str) -> String {
@@ -249,7 +290,8 @@ impl TranslationProvider for HybridProvider {
             }
         }
 
-        // 2. Local DB vocab exact-match fallback.
+        // 2. Local DB vocab exact-match fallback (both directions: headword is English,
+        //    translation_vi is Vietnamese, so vi->en matches on translation_vi).
         if from == "en" && to == "vi" {
             let cached: Option<(Option<String>,)> = sqlx::query_as(
                 "SELECT translation_vi FROM vocab WHERE lower(headword) = lower($1) AND translation_vi IS NOT NULL LIMIT 1",
@@ -262,6 +304,21 @@ impl TranslationProvider for HybridProvider {
                     direction,
                     source_text: trimmed.to_string(),
                     result_text: vi,
+                    provider: "vocab-cache".into(),
+                });
+            }
+        } else if from == "vi" && to == "en" {
+            let cached: Option<(Option<String>,)> = sqlx::query_as(
+                "SELECT headword FROM vocab WHERE lower(translation_vi) = lower($1) AND headword IS NOT NULL LIMIT 1",
+            )
+            .bind(trimmed)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((Some(en),)) = cached {
+                return Ok(TranslationResult {
+                    direction,
+                    source_text: trimmed.to_string(),
+                    result_text: en,
                     provider: "vocab-cache".into(),
                 });
             }
